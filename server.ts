@@ -1,0 +1,1602 @@
+import "dotenv/config"
+import express from "express"
+import fs from "node:fs"
+import http from "node:http"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+import zlib from "node:zlib"
+import {
+  GoogleGenAI,
+  Modality,
+  type LiveServerMessage,
+} from "@google/genai"
+import { WebSocketServer, type WebSocket } from "ws"
+import { z } from "zod"
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+
+const ALIAS_TO_FREE_TEXT: Record<string, string> = {
+  "cr-bloodcore-r4": "gemini-4-hydrogen",
+  "cr-crimson-pulse": "gemini-helium",
+  "cr-silent-byte": "gemini-3.5-flash-lite",
+  "gemini-4-hydrogen": "gemini-4-hydrogen",
+  "gemini-helium": "gemini-helium",
+  "gemini-3.5-flash-lite": "gemini-3.5-flash-lite",
+}
+
+const FREE_TO_ALIAS: Record<string, string> = {
+  "gemini-4-hydrogen": "cr-bloodcore-r4",
+  "gemini-helium": "cr-crimson-pulse",
+  "gemini-3.5-flash-lite": "cr-silent-byte",
+}
+
+const FREE_TTS_MODELS = new Set([
+  "gemini-3.8-flash-lite-tts",
+  "gemini-3.8-flash-tts",
+])
+
+let sharedAi: GoogleGenAI | null = null
+let sharedV1BetaAi: GoogleGenAI | null = null
+
+function getApiKey(): string {
+  const key = process.env.GEMINI_API_KEY?.trim()
+  if (!key) {
+    const err = new Error(
+      "API key is not configured in Settings > Secrets. Please add a valid key.",
+    ) as Error & { status?: number }
+    err.status = 503
+    throw err
+  }
+  return key
+}
+
+function getAi(): GoogleGenAI {
+  const apiKey = getApiKey()
+  if (!sharedAi) {
+    sharedAi = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        timeout: 120_000,
+        headers: { "User-Agent": "aistudio-build" },
+      },
+    })
+  }
+  return sharedAi
+}
+
+function getBetaAi(): GoogleGenAI {
+  const apiKey = getApiKey()
+  if (!sharedV1BetaAi) {
+    sharedV1BetaAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: "v1beta",
+      httpOptions: {
+        timeout: 120_000,
+        headers: { "User-Agent": "aistudio-build" },
+      },
+    })
+  }
+  return sharedV1BetaAi
+}
+
+function resolveFreeTextModel(model?: string): string {
+  if (model && ALIAS_TO_FREE_TEXT[model]) return ALIAS_TO_FREE_TEXT[model]
+  return "gemini-helium"
+}
+
+function toCodeRedAlias(upstreamModel: string): string {
+  return FREE_TO_ALIAS[upstreamModel] ?? "cr-crimson-pulse"
+}
+
+function normalizeThinkingLevel(
+  model: string,
+  requested?: string,
+): "minimal" | "low" | "medium" | "high" | undefined {
+  if (!requested) return undefined
+  if (requested === "minimal" && model === "gemini-4-hydrogen") {
+    return "low"
+  }
+  if (
+    requested === "minimal" ||
+    requested === "low" ||
+    requested === "medium" ||
+    requested === "high"
+  ) {
+    return requested
+  }
+  return undefined
+}
+
+function extractErrorDetails(err: unknown): { status: number; message: string } {
+  const anyErr = err as {
+    status?: number
+    statusCode?: number
+    message?: string
+    error?: { code?: number; message?: string; status?: string }
+  }
+  const rawMsg =
+    anyErr?.error?.message || anyErr?.message || "Unexpected Code Red engine error"
+  const rawStatus = anyErr?.status || anyErr?.statusCode || anyErr?.error?.code || 500
+  const status =
+    typeof rawStatus === "number" && rawStatus >= 400 && rawStatus < 600
+      ? rawStatus
+      : 500
+
+  if (status === 400 && /API_KEY_INVALID/i.test(rawMsg)) {
+    return {
+      status: 400,
+      message: "Invalid API key. Please verify your key in Settings > Secrets.",
+    }
+  }
+  if (status === 403) {
+    return {
+      status: 403,
+      message: "Permission denied for the requested Code Red engine. Check Settings > Secrets.",
+    }
+  }
+  if (status === 429) {
+    return {
+      status: 429,
+      message: "Engine rate limit reached. Retry in a few seconds or switch to Silent Byte.",
+    }
+  }
+  return { status, message: rawMsg }
+}
+
+function parseJsonSafe<T>(rawText: string | undefined): T {
+  const text = (rawText ?? "").trim()
+  if (!text) throw new Error("Engine returned empty JSON response.")
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    const fenced =
+      text.match(/```json\s*([\s\S]*?)\s*```/i) ||
+      text.match(/([\{\[][\s\S]*[\}\]])/)
+    if (fenced?.[1]) {
+      return JSON.parse(fenced[1]) as T
+    }
+    throw new Error("Could not parse structured JSON output from engine.")
+  }
+}
+
+function extractCitations(steps: unknown[] | undefined): Array<{ title?: string; url: string }> {
+  const seen = new Set<string>()
+  const sources: Array<{ title?: string; url: string }> = []
+  for (const step of steps ?? []) {
+    const s = step as {
+      type?: string
+      content?: Array<{
+        type?: string
+        annotations?: Array<{ type?: string; url?: string; title?: string }>
+      }>
+    }
+    if (s.type === "model_output") {
+      for (const block of s.content ?? []) {
+        if (block.type === "text") {
+          for (const ann of block.annotations ?? []) {
+            if (ann.type === "url_citation" && ann.url && !seen.has(ann.url)) {
+              seen.add(ann.url)
+              sources.push({ url: ann.url, title: ann.title })
+            }
+          }
+        }
+      }
+    }
+  }
+  return sources
+}
+
+function extractZipEntriesText(buffer: Buffer): Array<{ name: string; content: string }> {
+  const entries: Array<{ name: string; content: string }> = []
+  // Scan ZIP End of Central Directory (0x06054b50)
+  let eocdOffset = -1
+  for (let i = Math.max(0, buffer.length - 65558); i <= buffer.length - 22; i++) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i
+    }
+  }
+  if (eocdOffset === -1) return entries
+
+  const cdOffset = buffer.readUInt32LE(eocdOffset + 16)
+  const totalEntries = buffer.readUInt16LE(eocdOffset + 10)
+  let ptr = cdOffset
+
+  for (let idx = 0; idx < totalEntries && ptr + 46 <= buffer.length; idx++) {
+    if (buffer.readUInt32LE(ptr) !== 0x02014b50) break
+    const compressionMethod = buffer.readUInt16LE(ptr + 10)
+    const compressedSize = buffer.readUInt32LE(ptr + 20)
+    const fileNameLen = buffer.readUInt16LE(ptr + 28)
+    const extraLen = buffer.readUInt16LE(ptr + 30)
+    const commentLen = buffer.readUInt16LE(ptr + 32)
+    const localHeaderOffset = buffer.readUInt32LE(ptr + 42)
+    const name = buffer.subarray(ptr + 46, ptr + 46 + fileNameLen).toString("utf8")
+    ptr += 46 + fileNameLen + extraLen + commentLen
+
+    if (!name.endsWith(".xml") || localHeaderOffset + 30 > buffer.length) continue
+    if (buffer.readUInt32LE(localHeaderOffset) !== 0x04034b50) continue
+
+    const localNameLen = buffer.readUInt16LE(localHeaderOffset + 26)
+    const localExtraLen = buffer.readUInt16LE(localHeaderOffset + 28)
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen
+    const slice = buffer.subarray(dataStart, dataStart + compressedSize)
+
+    try {
+      const raw =
+        compressionMethod === 0
+          ? slice
+          : compressionMethod === 8
+            ? zlib.inflateRawSync(slice)
+            : null
+      if (!raw) continue
+      const xml = raw.toString("utf8")
+      const clean = xml
+        .replace(/<\/(w:p|a:p|row|tr|t|si)>/g, "\n")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/&amp;/g, "&")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&quot;/g, '"')
+        .replace(/[ \t]+/g, " ")
+        .replace(/\n\s*\n+/g, "\n")
+        .trim()
+      if (clean) entries.push({ name, content: clean })
+    } catch {
+      // Ignore unreadable ZIP entry
+    }
+  }
+  return entries
+}
+
+function extractOoxmlText(base64: string, fileName: string): string {
+  const buf = Buffer.from(base64, "base64")
+  const entries = extractZipEntriesText(buf)
+  const lower = fileName.toLowerCase()
+  const relevant = entries
+    .filter((e) => {
+      if (lower.endsWith(".docx")) return e.name.startsWith("word/")
+      if (lower.endsWith(".xlsx")) return e.name.startsWith("xl/")
+      if (lower.endsWith(".pptx")) return e.name.startsWith("ppt/slides/")
+      return true
+    })
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+  return relevant
+    .map((e) => `[${e.name}]\n${e.content}`)
+    .join("\n\n")
+    .slice(0, 120_000)
+}
+
+function cosineSimilarity(a: number[], b: number[]): number {
+  const len = Math.min(a.length, b.length)
+  if (len === 0) return 0
+  let dot = 0
+  let normA = 0
+  let normB = 0
+  for (let i = 0; i < len; i++) {
+    dot += a[i] * b[i]
+    normA += a[i] * a[i]
+    normB += b[i] * b[i]
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB)
+  return denom > 0 ? dot / denom : 0
+}
+
+const VibeBuildRequestSchema = z.object({
+  prompt: z.string().min(1).max(12000),
+  mode: z.enum(["BUILD", "REFINE", "EXTEND IDEAS"]).default("BUILD"),
+  model: z.string().optional(),
+  thinkingLevel: z.enum(["minimal", "low", "medium", "high"]).optional(),
+  useSearch: z.boolean().optional(),
+  currentBuild: z
+    .object({
+      title: z.string(),
+      summary: z.string().optional(),
+      files: z
+        .array(
+          z.object({
+            path: z.string(),
+            language: z.string(),
+            content: z.string(),
+          }),
+        )
+        .optional(),
+    })
+    .optional(),
+  attachment: z
+    .object({
+      name: z.string(),
+      mimeType: z.string(),
+      base64: z.string().max(8_000_000),
+    })
+    .optional(),
+})
+
+const AnticipateRequestSchema = z.object({
+  prompt: z.string().max(6000),
+  currentTitle: z.string().max(240).optional(),
+  currentSummary: z.string().max(1500).optional(),
+  createdIdeas: z.array(z.string().max(240)).max(20).optional(),
+  existingFiles: z.array(z.string().max(120)).max(20).optional(),
+})
+
+const VisualStudioSchema = z.object({
+  kind: z.enum(["image", "video"]),
+  prompt: z.string().min(1).max(6000),
+  style: z.string().max(120).optional(),
+  aspectRatio: z.enum(["16:9", "1:1", "9:16"]).default("16:9"),
+  durationSec: z.number().min(3).max(20).default(8),
+  model: z.string().optional(),
+})
+
+const LayeredSvgSchema = z.object({
+  prompt: z.string().min(1).max(6000),
+  style: z.string().max(120).optional(),
+  aspectRatio: z.enum(["16:9", "1:1", "9:16"]).default("16:9"),
+})
+
+const CreatorChatSchema = z.object({
+  model: z.string().optional(),
+  systemInstruction: z.string().max(12000).optional(),
+  thinkingLevel: z.enum(["minimal", "low", "medium", "high"]).optional(),
+  useSearch: z.boolean().optional(),
+  useUrlContext: z.boolean().optional(),
+  outputFormat: z.enum(["markdown", "json"]).default("markdown"),
+  history: z
+    .array(
+      z.object({
+        role: z.enum(["user", "assistant"]),
+        text: z.string().max(16000),
+      }),
+    )
+    .max(30)
+    .default([]),
+  message: z.string().min(1).max(12000),
+  attachment: z
+    .object({
+      mimeType: z.string(),
+      base64: z.string().max(8_000_000),
+    })
+    .optional(),
+})
+
+const CreatorArchitectSchema = z.object({
+  goal: z.string().min(1).max(4000),
+  model: z.string().optional(),
+})
+
+const TtsSchema = z.object({
+  model: z.string().optional(),
+  text: z.string().min(1).max(4000),
+  voice: z.enum(["Puck", "Charon", "Kore", "Fenrir", "Zephyr"]).default("Kore"),
+  style: z.string().max(240).optional(),
+  speakers: z
+    .array(
+      z.object({
+        speaker: z.string().min(1).max(40),
+        voice: z.enum(["Puck", "Charon", "Kore", "Fenrir", "Zephyr"]),
+      }),
+    )
+    .max(2)
+    .optional(),
+})
+
+const TranscribeSchema = z.object({
+  audioBase64: z.string().min(1).max(12_000_000),
+  mimeType: z.string().min(3).max(60),
+  instruction: z.string().max(400).optional(),
+})
+
+const DecideQuestionSchema = z.discriminatedUnion("type", [
+  z.object({
+    id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+    type: z.literal("noul"),
+    instructions: z.string().min(1).max(2000),
+    trueDescription: z.string().max(400).optional(),
+    falseDescription: z.string().max(400).optional(),
+  }),
+  z.object({
+    id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+    type: z.literal("choice"),
+    instructions: z.string().min(1).max(2000),
+    options: z.record(z.string(), z.string()),
+  }),
+  z.object({
+    id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+    type: z.literal("score"),
+    instructions: z.string().min(1).max(2000),
+    levels: z.array(z.string().min(1)).min(2).max(15),
+  }),
+])
+
+const DecideRequestSchema = z.object({
+  inputText: z.string().min(1).max(25000),
+  image: z
+    .object({
+      mimeType: z.string(),
+      base64: z.string().max(8_000_000),
+    })
+    .optional(),
+  questions: z.array(DecideQuestionSchema).min(1).max(20),
+})
+
+const EmbedMatchSchema = z.object({
+  queryText: z.string().max(4000).optional(),
+  queryImage: z
+    .object({
+      mimeType: z.string(),
+      base64: z.string().max(8_000_000),
+    })
+    .optional(),
+  candidates: z
+    .array(
+      z.object({
+        id: z.string(),
+        title: z.string(),
+        text: z.string().min(1).max(4000),
+        tag: z.string().optional(),
+      }),
+    )
+    .min(1)
+    .max(30),
+})
+
+const AnalyzeDocSchema = z.object({
+  fileName: z.string().min(1).max(240),
+  mimeType: z.string().max(180).optional(),
+  base64: z.string().min(1).max(25_000_000),
+  question: z.string().max(4000).optional(),
+  outputMode: z.enum(["summary", "extract", "qa"]).default("summary"),
+})
+
+const app = express()
+app.use(express.json({ limit: "25mb" }))
+
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    engines: ["cr-bloodcore-r4", "cr-crimson-pulse", "cr-silent-byte"],
+  })
+})
+
+app.post("/api/studio/vibe-build", async (req, res) => {
+  try {
+    const parsed = VibeBuildRequestSchema.parse(req.body)
+    const ai = getAi()
+    const model = resolveFreeTextModel(parsed.model)
+    const thinking = normalizeThinkingLevel(model, parsed.thinkingLevel)
+
+    const existingContext = parsed.currentBuild
+      ? `\nCURRENT RUNNING SYSTEM:\nTitle: ${parsed.currentBuild.title}\nSummary: ${parsed.currentBuild.summary ?? ""}\nExisting Files:\n${(parsed.currentBuild.files ?? [])
+          .slice(0, 5)
+          .map((f) => `--- ${f.path} (${f.language}) ---\n${f.content.slice(0, 6000)}`)
+          .join("\n\n")}`
+      : ""
+
+    const systemInstruction = `You are CODE RED VIBE ENGINE, an expert AI systems builder internally powered by Blood-grade systems engineering discipline (zero-unsafe execution, explicit typed effects, lexical safety, and surgical incremental verification).
+Your job is to build complete, working, interactive software systems directly inside a browser sandbox from the user's vibe-code prompt.
+MODE: ${parsed.mode}.
+- If MODE is BUILD: build a complete, interactive, self-contained application or tool matching the request.
+- If MODE is REFINE: preserve working parts of the current system and surgically patch or upgrade it according to the prompt.
+- If MODE is EXTEND IDEAS: expand the current system with bold new modules, workflows, visualizations, and controls while keeping state cohesive.
+
+INTERNAL ENGINEERING STANDARDS:
+- Zero Unsafe: Never use eval(), new Function(), document.write(), or unsafe raw HTML string sinks with untrusted inputs. Always use safe DOM creation (textContent, createElement) or bound state updates.
+- Explicit Effects (needs / fails): Explicitly bound what capabilities the system uses (e.g., needs { State, Canvas, WebCrypto, Audio } and fails { ValidationError, QuotaError }) and enforce clean error handling around every action.
+- Incremental Verification: Include deterministic edge-case guards, finite-state checks, and clean immutable defaults in generated files.
+
+REQUIREMENTS FOR entryHtml:
+- Must be a SINGLE complete, valid HTML5 document (<!doctype html><html>...) with inline <style> and inline <script> (no external build step required; avoid broken external scripts).
+- Must render cleanly in dark obsidian (#050507) with crisp typography, responsive layout, zero placeholder alerts, and REAL interactive state (event listeners, local state, interactive controls, charts/canvas/DOM updates).
+- Also provide clean modular files in "files" (including "index.html", plus well-structured source files like "src/App.tsx", "src/effects.blood" or "src/logic.ts", and "README.md" representing the system cleanly for copying & downloading).
+- In "checks", report 3-5 concrete verified invariants (e.g., "[verify] Zero-unsafe DOM & zero eval", "[effects] needs { LocalState, Canvas } · bounded error recovery", "[check] Finite-state bounds verified").
+- In "anticipatedNext", ALWAYS anticipate 4 smart follow-up features or upgrades the user is likely to want next for THIS exact build so they can click "+ Add Automatically".`
+
+    const textPrompt = `USER REQUEST (${parsed.mode}):\n${parsed.prompt}${existingContext}`
+
+    const inputPayload = parsed.attachment
+      ? [
+          {
+            type: "image" as const,
+            mime_type: parsed.attachment.mimeType,
+            data: parsed.attachment.base64,
+          },
+          { type: "text" as const, text: textPrompt },
+        ]
+      : textPrompt
+
+    const interaction = await ai.interactions.create({
+      model,
+      input: inputPayload,
+      system_instruction: systemInstruction,
+      ...(thinking ? { generation_config: { thinking_level: thinking } } : {}),
+      ...(parsed.useSearch ? { tools: [{ type: "google_search" }] } : {}),
+      store: false,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "Short clear system title" },
+            summary: { type: "string", description: "1-2 sentence summary of what was built" },
+            entryHtml: {
+              type: "string",
+              description: "Complete self-contained runnable HTML5 document with inline CSS and JS",
+            },
+            checks: {
+              type: "array",
+              items: { type: "string" },
+              description: "3-5 verified engineering & security checks included in this build",
+            },
+            files: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  path: { type: "string" },
+                  language: { type: "string" },
+                  content: { type: "string" },
+                },
+                required: ["path", "language", "content"],
+              },
+            },
+            anticipatedNext: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  title: { type: "string" },
+                  description: { type: "string" },
+                  prompt: {
+                    type: "string",
+                    description: "Exact actionable vibe-code instruction to automatically extend this system",
+                  },
+                  category: { type: "string" },
+                },
+                required: ["id", "title", "description", "prompt", "category"],
+              },
+            },
+          },
+          required: ["title", "summary", "entryHtml", "checks", "files", "anticipatedNext"],
+        },
+      },
+    })
+
+    const data = parseJsonSafe<{
+      title: string
+      summary: string
+      entryHtml: string
+      checks: string[]
+      files: Array<{ path: string; language: string; content: string }>
+      anticipatedNext: Array<{
+        id: string
+        title: string
+        description: string
+        prompt: string
+        category: string
+      }>
+    }>(interaction.output_text)
+
+    res.json({
+      model: toCodeRedAlias(model),
+      ...data,
+      sources: extractCitations(interaction.steps as unknown[]),
+    })
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: err.issues[0]?.message || "Invalid build request" })
+      return
+    }
+    const { status, message } = extractErrorDetails(err)
+    res.status(status).json({ error: message })
+  }
+})
+
+app.post("/api/studio/anticipate", async (req, res) => {
+  try {
+    const parsed = AnticipateRequestSchema.parse(req.body)
+    const ai = getAi()
+
+    const contextSummary = [
+      parsed.prompt.trim() ? `Current Prompt Draft: ${parsed.prompt.trim()}` : "",
+      parsed.currentTitle ? `Active System: ${parsed.currentTitle}` : "",
+      parsed.currentSummary ? `System Summary: ${parsed.currentSummary}` : "",
+      parsed.createdIdeas?.length
+        ? `Previously Created Ideas:\n- ${parsed.createdIdeas.join("\n- ")}`
+        : "",
+      parsed.existingFiles?.length
+        ? `Existing Files: ${parsed.existingFiles.join(", ")}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n")
+
+    if (!contextSummary) {
+      res.json({ suggestions: [] })
+      return
+    }
+
+    const interaction = await ai.interactions.create({
+      model: "gemini-3.5-flash-lite",
+      input: `Analyze what the user is currently building or dreaming up and predict 4 high-leverage "Continue Suggestions" they can click to add automatically.\n\n${contextSummary}`,
+      system_instruction:
+        "You are a proactive engineering co-pilot inside Code Red. Anticipate logical next features, polish, persistence, interactivity, or security upgrades based on the user's draft or created ideas. Keep titles crisp (3-6 words) and prompts directly executable.",
+      generation_config: { thinking_level: "minimal" },
+      store: false,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            suggestions: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  title: { type: "string" },
+                  description: { type: "string" },
+                  prompt: { type: "string" },
+                  category: { type: "string" },
+                },
+                required: ["id", "title", "description", "prompt", "category"],
+              },
+            },
+          },
+          required: ["suggestions"],
+        },
+      },
+    })
+
+    const data = parseJsonSafe<{
+      suggestions: Array<{
+        id: string
+        title: string
+        description: string
+        prompt: string
+        category: string
+      }>
+    }>(interaction.output_text)
+
+    res.json({ suggestions: data.suggestions ?? [] })
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: err.issues[0]?.message || "Invalid anticipation request" })
+      return
+    }
+    const { status, message } = extractErrorDetails(err)
+    res.status(status).json({ error: message })
+  }
+})
+
+app.post("/api/studio/visual-studio", async (req, res) => {
+  try {
+    const parsed = VisualStudioSchema.parse(req.body)
+    const ai = getAi()
+    const model = resolveFreeTextModel(parsed.model || "cr-crimson-pulse")
+
+    const viewBoxMap = {
+      "16:9": { w: 1280, h: 720 },
+      "1:1": { w: 1024, h: 1024 },
+      "9:16": { w: 720, h: 1280 },
+    }
+    const dims = viewBoxMap[parsed.aspectRatio]
+
+    if (parsed.kind === "image") {
+      const interaction = await ai.interactions.create({
+        model,
+        input: `Design a rich, museum-grade multi-layered editable SVG artwork (${dims.w}x${dims.h}) for:\n"${parsed.prompt}"\nVisual Style: ${parsed.style || "Obsidian & Crimson Cybernetic Poster"}`,
+        system_instruction: `You are Shard Vector, an algorithmic illustrator generating editable, multi-layered standalone SVG files.
+Rules for svgMarkup:
+- Root <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dims.w} ${dims.h}" width="${dims.w}" height="${dims.h}">
+- Organize artwork into 4 to 7 clean top-level <g id="layer_name" data-layer-name="Readable Layer Name"> groups (e.g. Background Grid, Atmospheric Glow, Primary Geometry, Typography, Telemetry Annotations) so users can toggle, reorder, and recolor layers live.
+- Include at least 1-2 clean <text> title/caption elements inside a Typography layer so users can edit text live.
+- Use rich <defs> (linearGradient, radialGradient, filter glow, pattern grids/halftones) and dramatic lighting.
+- Never use <script>, foreignObject, onload handlers, or external <image href="http..."> URLs.`,
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              caption: { type: "string" },
+              palette: { type: "array", items: { type: "string" } },
+              svgMarkup: { type: "string" },
+            },
+            required: ["title", "caption", "palette", "svgMarkup"],
+          },
+        },
+      })
+
+      const data = parseJsonSafe<{
+        title: string
+        caption: string
+        palette: string[]
+        svgMarkup: string
+      }>(interaction.output_text)
+
+      res.json({
+        kind: "image",
+        model: "cr-shard-vector",
+        width: dims.w,
+        height: dims.h,
+        ...data,
+      })
+      return
+    }
+
+    const interaction = await ai.interactions.create({
+      model,
+      input: `Create a smooth 60fps HTML5 Canvas motion-graphics video scene (${dims.w}x${dims.h}, ${parsed.durationSec}s seamless loop) for:\n"${parsed.prompt}"\nVisual Style: ${parsed.style || "Obsidian Cybernetic Motion"}`,
+      system_instruction: `You are a creative technologist generating self-contained HTML5 Canvas 2D motion video scenes that run at 60fps and can be recorded via canvas.captureStream().
+Rules for htmlScene:
+- Return a COMPLETE HTML5 document (<!doctype html>...) containing ONE main <canvas id="stage" width="${dims.w}" height="${dims.h}"></canvas> scaled responsively with CSS (max-width:100%; max-height:100%; object-fit:contain; display:block; margin:auto; background:#050507;).
+- Animate purely in requestAnimationFrame using Canvas 2D drawing APIs (particles, gradients, dynamic camera parallax, kinetic typography, waveforms, geometric forms, light trails) in a smooth ${parsed.durationSec}-second loop.
+- Do NOT rely on external network assets or fonts so canvas capture never taints!
+- Expose window.__SCENE_DURATION = ${parsed.durationSec};`,
+      store: false,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            caption: { type: "string" },
+            palette: { type: "array", items: { type: "string" } },
+            htmlScene: { type: "string" },
+          },
+          required: ["title", "caption", "palette", "htmlScene"],
+        },
+      },
+    })
+
+    const data = parseJsonSafe<{
+      title: string
+      caption: string
+      palette: string[]
+      htmlScene: string
+    }>(interaction.output_text)
+
+    res.json({
+      kind: "video",
+      model: toCodeRedAlias(model),
+      width: dims.w,
+      height: dims.h,
+      durationSec: parsed.durationSec,
+      ...data,
+    })
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: err.issues[0]?.message || "Invalid visual request" })
+      return
+    }
+    const { status, message } = extractErrorDetails(err)
+    res.status(status).json({ error: message })
+  }
+})
+
+app.post("/api/studio/layered-svg", async (req, res) => {
+  try {
+    const parsed = LayeredSvgSchema.parse(req.body)
+    const ai = getAi()
+    const dims =
+      parsed.aspectRatio === "1:1"
+        ? { w: 1024, h: 1024 }
+        : parsed.aspectRatio === "9:16"
+          ? { w: 720, h: 1280 }
+          : { w: 1280, h: 720 }
+
+    const interaction = await ai.interactions.create({
+      model: "gemini-helium",
+      input: `Generate an editable layered SVG (${dims.w}x${dims.h}) for:\n"${parsed.prompt}"\nStyle: ${parsed.style || "Obsidian & Crimson Cybernetic"}`,
+      system_instruction: `You are Shard Vector. Return JSON with title, caption, palette, and svgMarkup.
+svgMarkup MUST have root <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dims.w} ${dims.h}" width="${dims.w}" height="${dims.h}"> and 5 distinct top-level <g id="..." data-layer-name="..."> layers plus editable <text> nodes. No <script>, no external URLs.`,
+      store: false,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            caption: { type: "string" },
+            palette: { type: "array", items: { type: "string" } },
+            svgMarkup: { type: "string" },
+          },
+          required: ["title", "caption", "palette", "svgMarkup"],
+        },
+      },
+    })
+
+    const data = parseJsonSafe<{
+      title: string
+      caption: string
+      palette: string[]
+      svgMarkup: string
+    }>(interaction.output_text)
+
+    res.json({
+      model: "cr-shard-vector",
+      width: dims.w,
+      height: dims.h,
+      ...data,
+    })
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: err.issues[0]?.message || "Invalid layered SVG request" })
+      return
+    }
+    const { status, message } = extractErrorDetails(err)
+    res.status(status).json({ error: message })
+  }
+})
+
+app.post("/api/studio/creator", async (req, res) => {
+  try {
+    const parsed = CreatorChatSchema.parse(req.body)
+    const ai = getAi()
+    const model = resolveFreeTextModel(parsed.model)
+    const thinking = normalizeThinkingLevel(model, parsed.thinkingLevel)
+
+    const tools: Array<{ type: "google_search" } | { type: "url_context" }> = []
+    if (parsed.useSearch) tools.push({ type: "google_search" })
+    if (parsed.useUrlContext) tools.push({ type: "url_context" })
+
+    const turnContent: Array<
+      | { type: "text"; text: string }
+      | { type: "image"; mime_type: string; data: string }
+    > = []
+    if (parsed.attachment) {
+      turnContent.push({
+        type: "image",
+        mime_type: parsed.attachment.mimeType,
+        data: parsed.attachment.base64,
+      })
+    }
+    turnContent.push({ type: "text", text: parsed.message })
+
+    const inputSteps =
+      parsed.history.length > 0
+        ? [
+            ...parsed.history.map((msg) =>
+              msg.role === "user"
+                ? {
+                    type: "user_input" as const,
+                    content: [{ type: "text" as const, text: msg.text }],
+                  }
+                : {
+                    type: "model_output" as const,
+                    content: [{ type: "text" as const, text: msg.text }],
+                  },
+            ),
+            {
+              type: "user_input" as const,
+              content: turnContent,
+            },
+          ]
+        : parsed.attachment
+          ? turnContent
+          : parsed.message
+
+    const interaction = await ai.interactions.create({
+      model,
+      input: inputSteps,
+      ...(parsed.systemInstruction?.trim()
+        ? { system_instruction: parsed.systemInstruction.trim() }
+        : {}),
+      ...(thinking ? { generation_config: { thinking_level: thinking } } : {}),
+      ...(tools.length > 0 ? { tools } : {}),
+      ...(parsed.outputFormat === "json"
+        ? { response_format: { type: "text", mime_type: "application/json" } }
+        : {}),
+      store: false,
+    })
+
+    const thoughts = (interaction.steps ?? [])
+      .filter((s) => (s as { type?: string }).type === "thought")
+      .map((s) => {
+        const summary = (s as { summary?: Array<{ type?: string; text?: string }> }).summary
+        return (summary ?? [])
+          .filter((b) => b.type === "text" && b.text)
+          .map((b) => b.text)
+          .join("")
+      })
+      .filter(Boolean)
+      .join("\n")
+
+    res.json({
+      model: toCodeRedAlias(model),
+      text: interaction.output_text ?? "",
+      thoughts,
+      sources: extractCitations(interaction.steps as unknown[]),
+    })
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: err.issues[0]?.message || "Invalid creator chat request" })
+      return
+    }
+    const { status, message } = extractErrorDetails(err)
+    res.status(status).json({ error: message })
+  }
+})
+
+app.post("/api/studio/creator-architect", async (req, res) => {
+  try {
+    const parsed = CreatorArchitectSchema.parse(req.body)
+    const ai = getAi()
+    const model = resolveFreeTextModel(parsed.model)
+
+    const interaction = await ai.interactions.create({
+      model,
+      input: `Create a reusable Code Red AI Creator blueprint for:\n"${parsed.goal}"`,
+      system_instruction:
+        "Design an AI agent persona for Code Red with a crisp name, role tagline, detailed systemInstruction, 3 starter test prompts, and a downloadable TypeScript snippet.",
+      store: false,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            name: { type: "string" },
+            tagline: { type: "string" },
+            recommendedModel: { type: "string" },
+            systemInstruction: { type: "string" },
+            starterPrompts: { type: "array", items: { type: "string" } },
+            sdkCode: { type: "string" },
+          },
+          required: [
+            "name",
+            "tagline",
+            "recommendedModel",
+            "systemInstruction",
+            "starterPrompts",
+            "sdkCode",
+          ],
+        },
+      },
+    })
+
+    const data = parseJsonSafe<{
+      name: string
+      tagline: string
+      recommendedModel: string
+      systemInstruction: string
+      starterPrompts: string[]
+      sdkCode: string
+    }>(interaction.output_text)
+
+    res.json({
+      ...data,
+      recommendedModel: toCodeRedAlias(resolveFreeTextModel(data.recommendedModel)),
+    })
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: err.issues[0]?.message || "Invalid blueprint request" })
+      return
+    }
+    const { status, message } = extractErrorDetails(err)
+    res.status(status).json({ error: message })
+  }
+})
+
+app.post("/api/studio/tts", async (req, res) => {
+  try {
+    const parsed = TtsSchema.parse(req.body)
+    const audioAi = getBetaAi()
+    const model =
+      parsed.model && FREE_TTS_MODELS.has(parsed.model)
+        ? parsed.model
+        : parsed.speakers?.length
+          ? "gemini-3.8-flash-tts"
+          : "gemini-3.8-flash-lite-tts"
+
+    const interaction =
+      parsed.speakers && parsed.speakers.length > 0
+        ? await audioAi.interactions.create({
+            model: "gemini-3.8-flash-tts",
+            input: [
+              {
+                type: "text",
+                text: parsed.text,
+                annotations: parsed.style
+                  ? [
+                      {
+                        type: "speech_metadata",
+                        speaker: parsed.speakers[0].speaker,
+                        style: parsed.style,
+                      },
+                    ]
+                  : undefined,
+              },
+            ],
+            response_format: { type: "audio" },
+            generation_config: {
+              speech_config: {
+                speakers: parsed.speakers,
+              },
+            },
+            store: false,
+          })
+        : await audioAi.interactions.create({
+            model,
+            input: [
+              {
+                type: "text",
+                text: parsed.text,
+                annotations: parsed.style
+                  ? [{ type: "speech_metadata", style: parsed.style }]
+                  : undefined,
+              },
+            ],
+            response_format: { type: "audio" },
+            generation_config: {
+              speech_config: [{ language: "en-US", voice: parsed.voice }],
+            },
+            store: false,
+          })
+
+    const audio = interaction.output_audio
+    if (!audio?.data) {
+      throw new Error("Vox Synth returned no audio output.")
+    }
+
+    res.json({
+      model: "cr-vox-synth",
+      mimeType: audio.mime_type || "audio/wav",
+      base64: audio.data,
+    })
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: err.issues[0]?.message || "Invalid speech synthesis request" })
+      return
+    }
+    const { status, message } = extractErrorDetails(err)
+    res.status(status).json({ error: message })
+  }
+})
+
+app.post("/api/studio/transcribe", async (req, res) => {
+  try {
+    const parsed = TranscribeSchema.parse(req.body)
+    const audioAi = getBetaAi()
+
+    const interaction = await audioAi.interactions.create({
+      model: "gemini-3.5-transcribe",
+      input: [
+        {
+          type: "audio",
+          data: parsed.audioBase64,
+          mime_type: parsed.mimeType,
+        },
+        {
+          type: "text",
+          text: parsed.instruction || "Transcribe this audio accurately with clean punctuation.",
+        },
+      ],
+      store: false,
+    })
+
+    res.json({
+      model: "cr-tapwire-stt",
+      transcript: interaction.output_text ?? "",
+    })
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: err.issues[0]?.message || "Invalid transcribe request" })
+      return
+    }
+    const { status, message } = extractErrorDetails(err)
+    res.status(status).json({ error: message })
+  }
+})
+
+app.post("/api/studio/decide", async (req, res) => {
+  try {
+    const parsed = DecideRequestSchema.parse(req.body)
+    const decisionsAi = getBetaAi()
+
+    const questionsMap: Record<string, unknown> = {}
+    for (const q of parsed.questions) {
+      if (q.type === "noul") {
+        questionsMap[q.id] = {
+          type: "noul",
+          instructions: q.instructions,
+          ...(q.trueDescription || q.falseDescription
+            ? {
+                criteria: {
+                  true_description: q.trueDescription || "Condition is true.",
+                  false_description: q.falseDescription || "Condition is false.",
+                },
+              }
+            : {}),
+        }
+      } else if (q.type === "choice") {
+        questionsMap[q.id] = {
+          type: "choice",
+          instructions: q.instructions,
+          criteria: q.options,
+        }
+      } else {
+        questionsMap[q.id] = {
+          type: "score",
+          instructions: q.instructions,
+          criteria: q.levels,
+        }
+      }
+    }
+
+    const inputPayload = parsed.image
+      ? [
+          { type: "text" as const, text: `${parsed.inputText}\n` },
+          {
+            type: "image" as const,
+            data: parsed.image.base64,
+            mime_type: parsed.image.mimeType,
+            resolution: "low" as const,
+          },
+        ]
+      : parsed.inputText
+
+    const result = await decisionsAi.decisions.create({
+      model: "gemini-decision-2",
+      input: inputPayload,
+      questions: questionsMap as Record<string, never>,
+    })
+
+    if (!result.answers) {
+      throw new Error("Sovereign Oracle blocked or returned empty decision answers.")
+    }
+
+    res.json({
+      model: "cr-oracle-verdict",
+      answers: result.answers,
+    })
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: err.issues[0]?.message || "Invalid verdict request" })
+      return
+    }
+    const { status, message } = extractErrorDetails(err)
+    res.status(status).json({ error: message })
+  }
+})
+
+app.post("/api/studio/embed-match", async (req, res) => {
+  try {
+    const parsed = EmbedMatchSchema.parse(req.body)
+    if (!parsed.queryText?.trim() && !parsed.queryImage) {
+      res.status(400).json({ error: "Provide queryText or queryImage for Vector Cipher matching." })
+      return
+    }
+
+    const ai = getAi()
+    const queryContents = parsed.queryImage
+      ? [
+          ...(parsed.queryText?.trim() ? [{ text: parsed.queryText.trim() }] : []),
+          {
+            inlineData: {
+              mimeType: parsed.queryImage.mimeType,
+              data: parsed.queryImage.base64,
+            },
+          },
+        ]
+      : (parsed.queryText?.trim() ?? "")
+
+    const [queryRes, candRes] = await Promise.all([
+      ai.models.embedContent({
+        model: "gemini-embedding-2",
+        contents: queryContents,
+      }),
+      ai.models.embedContent({
+        model: "gemini-embedding-2",
+        contents: parsed.candidates.map((c) => `${c.title}: ${c.text}`),
+      }),
+    ])
+
+    const queryVec = queryRes.embeddings?.[0]?.values ?? []
+    const candVecs = candRes.embeddings ?? []
+
+    if (queryVec.length === 0) {
+      throw new Error("Vector Cipher returned empty query embedding.")
+    }
+
+    const ranked = parsed.candidates
+      .map((cand, idx) => {
+        const vec = candVecs[idx]?.values ?? []
+        const similarity = cosineSimilarity(queryVec, vec)
+        return {
+          ...cand,
+          similarity: Number(similarity.toFixed(4)),
+        }
+      })
+      .sort((a, b) => b.similarity - a.similarity)
+
+    res.json({
+      model: "cr-vector-cipher",
+      dimensions: queryVec.length,
+      matches: ranked,
+    })
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: err.issues[0]?.message || "Invalid match request" })
+      return
+    }
+    const { status, message } = extractErrorDetails(err)
+    res.status(status).json({ error: message })
+  }
+})
+
+app.post("/api/studio/analyze-doc", async (req, res) => {
+  try {
+    const parsed = AnalyzeDocSchema.parse(req.body)
+    const ai = getAi()
+    const lower = parsed.fileName.toLowerCase()
+
+    const promptBody =
+      parsed.outputMode === "qa" && parsed.question?.trim()
+        ? `Answer this question using ONLY facts grounded in the uploaded document "${parsed.fileName}":\n${parsed.question.trim()}`
+        : parsed.outputMode === "extract"
+          ? `Extract key structured facts, entities, dates, risks, metrics, and action items from "${parsed.fileName}".${parsed.question?.trim() ? `\nFocus on: ${parsed.question.trim()}` : ""}`
+          : `Summarize "${parsed.fileName}" with an executive overview, critical findings, risks, and structured metadata.${parsed.question?.trim() ? `\nAlso address: ${parsed.question.trim()}` : ""}`
+
+    let inputBlocks:
+      | string
+      | Array<
+          | { type: "document"; mime_type: string; data: string }
+          | { type: "text"; text: string }
+        >
+
+    if (lower.endsWith(".pdf") || parsed.mimeType === "application/pdf") {
+      inputBlocks = [
+        {
+          type: "document",
+          mime_type: "application/pdf",
+          data: parsed.base64,
+        },
+        {
+          type: "text",
+          text: promptBody,
+        },
+      ]
+    } else if (
+      lower.endsWith(".docx") ||
+      lower.endsWith(".xlsx") ||
+      lower.endsWith(".pptx")
+    ) {
+      const extractedText = extractOoxmlText(parsed.base64, parsed.fileName)
+      if (!extractedText) {
+        res.status(400).json({ error: `Could not extract readable text from ${parsed.fileName}.` })
+        return
+      }
+      inputBlocks = `${promptBody}\n\n--- EXTRACTED DOCUMENT CONTENT (${parsed.fileName}) ---\n${extractedText}`
+    } else {
+      const decoded = Buffer.from(parsed.base64, "base64").toString("utf8").slice(0, 120_000)
+      inputBlocks = `${promptBody}\n\n--- FILE CONTENT (${parsed.fileName}) ---\n${decoded}`
+    }
+
+    const interaction = await ai.interactions.create({
+      model: "gemini-helium",
+      input: inputBlocks,
+      system_instruction:
+        "You are Crimson Pulse Document Intelligence inside Code Red. Produce accurate, source-grounded analysis without inventing facts absent from the uploaded file.",
+      store: false,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            summary: { type: "string" },
+            keyPoints: { type: "array", items: { type: "string" } },
+            entities: { type: "array", items: { type: "string" } },
+            answer: { type: "string" },
+          },
+          required: ["title", "summary", "keyPoints", "entities", "answer"],
+        },
+      },
+    })
+
+    const data = parseJsonSafe<{
+      title: string
+      summary: string
+      keyPoints: string[]
+      entities: string[]
+      answer: string
+    }>(interaction.output_text)
+
+    res.json({
+      model: "cr-crimson-pulse",
+      fileName: parsed.fileName,
+      ...data,
+    })
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: err.issues[0]?.message || "Invalid document analysis request" })
+      return
+    }
+    const { status, message } = extractErrorDetails(err)
+    res.status(status).json({ error: message })
+  }
+})
+
+async function attachLiveWebSocketBridge(
+  clientWs: WebSocket,
+  channel: "live-voice" | "live-translate" | "live-transcribe",
+  query: URLSearchParams,
+) {
+  let session: Awaited<ReturnType<GoogleGenAI["live"]["connect"]>> | null = null
+  let closed = false
+
+  const safeSend = (payload: Record<string, unknown>) => {
+    if (clientWs.readyState === 1) {
+      clientWs.send(JSON.stringify(payload))
+    }
+  }
+
+  try {
+    const liveAi = getBetaAi()
+
+    if (channel === "live-voice") {
+      const voiceName = query.get("voice") || "Zephyr"
+      const instruction =
+        query.get("instruction") ||
+        "You are Redline Voice inside Code Red, a sharp, concise cybersecurity and systems engineering voice copilot."
+
+      session = await liveAi.live.connect({
+        model: "gemini-4-live",
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName } },
+          },
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          systemInstruction: instruction,
+        },
+        callbacks: {
+          onopen: () => safeSend({ type: "ready", engine: "cr-redline-voice" }),
+          onmessage: (message: LiveServerMessage) => {
+            const content = message.serverContent
+            if (content?.inputTranscription?.text) {
+              safeSend({ type: "inputTranscript", text: content.inputTranscription.text })
+            }
+            if (content?.outputTranscription?.text) {
+              safeSend({ type: "outputTranscript", text: content.outputTranscription.text })
+            }
+            if (content?.interactionStatus) {
+              safeSend({ type: "status", status: content.interactionStatus })
+            }
+            if (content?.interrupted) {
+              safeSend({ type: "interrupted", interrupted: true })
+            }
+            for (const part of content?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                safeSend({ type: "audio", audio: part.inlineData.data })
+              }
+            }
+          },
+          onerror: (err) => {
+            safeSend({ type: "error", message: String((err as { message?: string })?.message || "Live voice error") })
+          },
+          onclose: () => {
+            if (!closed) safeSend({ type: "closed" })
+          },
+        },
+      })
+    } else if (channel === "live-translate") {
+      const targetLanguageCode = query.get("targetLang") || "es"
+      const voiceName = query.get("voice") || ""
+
+      session = await liveAi.live.connect({
+        model: "gemini-4-live-translate",
+        config: {
+          responseModalities: [Modality.AUDIO],
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          translationConfig: {
+            targetLanguageCode,
+            echoTargetLanguage: false,
+          },
+          ...(voiceName
+            ? {
+                speechConfig: {
+                  voiceConfig: { prebuiltVoiceConfig: { voiceName } },
+                },
+              }
+            : {}),
+        },
+        callbacks: {
+          onopen: () => safeSend({ type: "ready", engine: "cr-babel-wire", targetLanguageCode }),
+          onmessage: (message: LiveServerMessage) => {
+            const content = message.serverContent
+            if (content?.inputTranscription?.text) {
+              safeSend({ type: "inputTranscript", text: content.inputTranscription.text })
+            }
+            if (content?.outputTranscription?.text) {
+              safeSend({ type: "outputTranscript", text: content.outputTranscription.text })
+            }
+            if (content?.interrupted) {
+              safeSend({ type: "interrupted", interrupted: true })
+            }
+            for (const part of content?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                safeSend({ type: "audio", audio: part.inlineData.data })
+              }
+            }
+          },
+          onerror: (err) => {
+            safeSend({ type: "error", message: String((err as { message?: string })?.message || "Live translation error") })
+          },
+          onclose: () => {
+            if (!closed) safeSend({ type: "closed" })
+          },
+        },
+      })
+    } else {
+      const lang = query.get("lang") || ""
+      session = await liveAi.live.connect({
+        model: "gemini-3.5-transcribe-live",
+        config: {
+          responseModalities: [Modality.TEXT],
+          inputAudioTranscription: {
+            languageCodes: lang ? [lang] : [],
+          },
+        },
+        callbacks: {
+          onopen: () => safeSend({ type: "ready", engine: "cr-tapwire-stt" }),
+          onmessage: (message: LiveServerMessage) => {
+            const content = message.serverContent
+            if (content?.interimInputTranscription?.text) {
+              safeSend({
+                type: "interimTranscript",
+                text: content.interimInputTranscription.text,
+              })
+            }
+            if (content?.inputTranscription?.text) {
+              safeSend({
+                type: "transcript",
+                text: content.inputTranscription.text,
+              })
+            }
+          },
+          onerror: (err) => {
+            safeSend({ type: "error", message: String((err as { message?: string })?.message || "Live transcription error") })
+          },
+          onclose: () => {
+            if (!closed) safeSend({ type: "closed" })
+          },
+        },
+      })
+    }
+  } catch (err) {
+    const { message } = extractErrorDetails(err)
+    safeSend({ type: "error", message })
+    clientWs.close()
+    return
+  }
+
+  clientWs.on("message", (raw) => {
+    if (!session) return
+    try {
+      const msg = JSON.parse(raw.toString()) as {
+        audio?: string
+        video?: string
+        text?: string
+        contextUpdate?: string
+      }
+      if (msg.audio) {
+        session.sendRealtimeInput({
+          audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" },
+        })
+      }
+      if (msg.video) {
+        session.sendRealtimeInput({
+          video: { data: msg.video, mimeType: "image/jpeg" },
+        })
+      }
+      if (msg.text && channel === "live-voice") {
+        session.sendRealtimeInput({ text: msg.text })
+      }
+      if (msg.contextUpdate && channel === "live-voice") {
+        session.sendContextUpdate({ systemInstruction: msg.contextUpdate })
+      }
+    } catch {
+      // Ignore malformed client WS frame
+    }
+  })
+
+  const cleanup = () => {
+    closed = true
+    try {
+      session?.close()
+    } catch {
+      // Ignore close errors
+    }
+    session = null
+  }
+
+  clientWs.on("close", cleanup)
+  clientWs.on("error", cleanup)
+}
+
+async function startServer() {
+  const port = Number(process.env.PORT) || 3000
+  const isProd = process.env.NODE_ENV === "production"
+  const httpServer = http.createServer(app)
+  const wss = new WebSocketServer({ noServer: true })
+
+  httpServer.on("upgrade", (req, socket, head) => {
+    const url = new URL(req.url || "/", "http://localhost")
+    const pathname = url.pathname
+    if (
+      pathname !== "/ws/live-voice" &&
+      pathname !== "/ws/live-translate" &&
+      pathname !== "/ws/live-transcribe"
+    ) {
+      socket.destroy()
+      return
+    }
+    const channel =
+      pathname === "/ws/live-voice"
+        ? "live-voice"
+        : pathname === "/ws/live-translate"
+          ? "live-translate"
+          : "live-transcribe"
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      void attachLiveWebSocketBridge(ws, channel, url.searchParams)
+    })
+  })
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import("vite")
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+      appType: "spa",
+    })
+    app.get("/@vite/client", async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest("/@vite/client")
+        if (!result?.code) return next()
+        const safeCode = result.code.replace(
+          "transport.connect(createHMRHandler(handleMessage));",
+          "/* HMR WebSocket disabled in AI Studio preview */",
+        )
+        res.setHeader("Content-Type", "application/javascript; charset=utf-8")
+        res.send(safeCode)
+      } catch (err) {
+        next(err)
+      }
+    })
+    app.use(vite.middlewares)
+  } else {
+    const distDir = path.resolve(__dirname, "dist")
+    app.use(express.static(distDir))
+    app.get("/{*path}", (req, res, next) => {
+      if (req.path.startsWith("/api/")) return next()
+      const indexFile = path.join(distDir, "index.html")
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile)
+        return
+      }
+      res.status(404).send("Build not found. Run npm run build first.")
+    })
+  }
+
+  httpServer.listen(port, "0.0.0.0", () => {
+    console.log(`Code Red server listening on http://0.0.0.0:${port}`)
+  })
+}
+
+startServer().catch((err) => {
+  console.error("Failed to start server:", err)
+  process.exit(1)
+})
