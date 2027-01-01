@@ -8,7 +8,7 @@ import {
   type AwesomeListEntry,
   type McpServerEntry,
   type SelfHostedAlternative,
-} from "./src/data/arsenal"
+} from "./src/data/arsenal.ts"
 
 export interface ToolkitFile {
   path: string
