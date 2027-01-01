@@ -1,11 +1,34 @@
-<div align="center">
+# Code Red
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+AI build environment. Describe an app, site or game. Claude writes it, and it runs in the live preview.
 
-  <h1>Built with AI Studio</h2>
+## Run it
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+Needs Node 20.6 or later. There is nothing to install.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+```sh
+cp .env.example .env   # add your Anthropic API key and choose an access code
+npm run dev            # http://localhost:3000
+```
 
-</div>
+`npm start` reads settings from the host's environment. `npm test` runs the server tests.
+
+## Parts
+
+| Path | What it does |
+| --- | --- |
+| `public/index.html` | The whole interface: prompt, live preview, build log, node map, telemetry, files |
+| `public/demos/` | The three example builds |
+| `server.mjs` | Serves `public/` and streams builds from the Claude API |
+
+## Hosting
+
+The host must run Node. A static host serves the site and examples, but not live builds. Set `ANTHROPIC_API_KEY` and `CODE_RED_ACCESS_CODE` as secrets there, never in the repo.
+
+Builds run in a sandboxed frame with no access to the page, its storage or the access code.
+
+## Limits
+
+- Each build is one HTML file.
+- Projects are saved in the visitor's browser only.
+- There are no user accounts or billing. One shared access code protects the API key.
