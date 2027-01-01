@@ -203,6 +203,7 @@ export function CodeRedWorkspace({
   onSignalRef.current = onAgentSignal
   const logScrollRef = React.useRef<HTMLDivElement | null>(null)
   const prevLogLenRef = React.useRef(INITIAL_LOGS.length)
+  const promptInputRef = React.useRef<HTMLTextAreaElement | null>(null)
 
   const streamRef = React.useRef<MediaStream | null>(null)
   const audioCtxRef = React.useRef<AudioContext | null>(null)
@@ -537,11 +538,28 @@ export function CodeRedWorkspace({
     ],
   )
 
-  const handleApplySuggestion = (item: AnticipatedSuggestion) => {
+  const handleAddSuggestionToPrompt = (item: AnticipatedSuggestion) => {
+    setPrompt((prev) => {
+      const clean = prev.trim()
+      if (!clean) return item.prompt
+      if (clean.includes(item.prompt)) return prev
+      return `${clean}\n+ ${item.prompt}`
+    })
+    appendLog(`Added to prompt: ${item.title}`)
+    onSignalRef.current({
+      state: "listening",
+      note: `Added to prompt: ${item.title}`,
+      ripple: true,
+      durationMs: 1800,
+    })
+    promptInputRef.current?.focus({ preventScroll: true })
+  }
+
+  const handleRunSuggestionNow = (item: AnticipatedSuggestion) => {
     setPrompt(item.prompt)
     const targetMode = activeBuild ? "REFINE" : "BUILD"
     setMode(targetMode)
-    appendLog(`Auto-adding suggestion: ${item.title}`)
+    appendLog(`Auto-building suggestion: ${item.title}`)
     void runVibeBuild(item.prompt, targetMode, true)
   }
 
@@ -1048,6 +1066,7 @@ export function CodeRedWorkspace({
             className="mt-4 rounded-[4px] border border-[#ff1f2d] bg-[#070709] p-4 sm:p-5 shadow-[0_0_32px_rgba(255,31,45,0.08)]"
           >
             <textarea
+              ref={promptInputRef}
               rows={3}
               value={prompt}
               onFocus={() =>
@@ -1335,31 +1354,73 @@ export function CodeRedWorkspace({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-                {suggestions.slice(0, 4).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    disabled={isBuildingApi}
-                    onClick={() => handleApplySuggestion(item)}
-                    className="group flex flex-col justify-between rounded-[3px] border border-zinc-800 bg-[#0b0a0e] p-2.5 text-left transition-colors hover:border-[#ff1f2d] disabled:opacity-50"
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-1.5 font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-                        <span>{item.category}</span>
-                        <span className="inline-flex items-center gap-0.5 text-[#ff3b4a] group-hover:translate-x-0.5 transition-transform">
-                          <Plus className="h-3 w-3" />
-                          <span>Add Auto</span>
-                        </span>
+                {suggestions.slice(0, 4).map((item) => {
+                  const alreadyInPrompt = prompt.includes(item.prompt)
+                  return (
+                    <div
+                      key={item.id}
+                      className={`group flex flex-col justify-between rounded-[3px] border p-2.5 transition-colors ${
+                        alreadyInPrompt
+                          ? "border-emerald-500/50 bg-emerald-950/15"
+                          : "border-zinc-800 bg-[#0b0a0e] hover:border-[#ff1f2d]"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleAddSuggestionToPrompt(item)}
+                        className="flex-1 text-left"
+                      >
+                        <div className="flex items-center justify-between gap-1.5 font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                          <span className="truncate">{item.category}</span>
+                          <span
+                            className={`inline-flex items-center gap-0.5 shrink-0 ${
+                              alreadyInPrompt
+                                ? "text-emerald-400"
+                                : "text-[#ff3b4a] group-hover:translate-x-0.5 transition-transform"
+                            }`}
+                          >
+                            {alreadyInPrompt ? (
+                              <>
+                                <Check className="h-3 w-3" />
+                                <span>Added</span>
+                              </>
+                            ) : (
+                              <>
+                                <Plus className="h-3 w-3" />
+                                <span>Add to Prompt</span>
+                              </>
+                            )}
+                          </span>
+                        </div>
+                        <p className="mt-1 font-mono text-xs font-semibold text-zinc-100 line-clamp-1">
+                          {item.title}
+                        </p>
+                        <p className="mt-0.5 font-mono text-[11px] text-zinc-400 line-clamp-2">
+                          {item.description}
+                        </p>
+                      </button>
+
+                      <div className="mt-2 flex items-center justify-between border-t border-zinc-800/70 pt-1.5 font-mono text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() => handleAddSuggestionToPrompt(item)}
+                          className="text-zinc-400 hover:text-white"
+                        >
+                          {alreadyInPrompt ? "In prompt ✓" : "+ Append to prompt"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBuildingApi}
+                          onClick={() => handleRunSuggestionNow(item)}
+                          className="inline-flex items-center gap-0.5 rounded-[2px] border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-zinc-300 hover:border-[#ff1f2d] hover:text-white disabled:opacity-50"
+                        >
+                          <Zap className="h-2.5 w-2.5 text-[#ff3b4a]" />
+                          <span>Run</span>
+                        </button>
                       </div>
-                      <p className="mt-1 font-mono text-xs font-semibold text-zinc-100 line-clamp-1">
-                        {item.title}
-                      </p>
-                      <p className="mt-0.5 font-mono text-[11px] text-zinc-400 line-clamp-2">
-                        {item.description}
-                      </p>
                     </div>
-                  </button>
-                ))}
+                  )
+                })}
               </div>
             </div>
           )}
