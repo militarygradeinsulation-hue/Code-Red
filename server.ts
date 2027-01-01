@@ -13,6 +13,20 @@ import {
 } from "@google/genai"
 import { WebSocketServer, type WebSocket } from "ws"
 import { z } from "zod"
+import {
+  CAVEMAN_OUTPUT_DIRECTIVE,
+  analyzeCodeREA,
+  buildMcpConfigJson,
+  buildTokenSaveGraph,
+  callLlamaCppChat,
+  compressPromptLLMLingua,
+  convertToMarkdownMarkItDown,
+  extractUrlsFromPrompt,
+  fetchBrowserSnapshot,
+  getLlamaCppConfig,
+  matchCatalogsForPrompt,
+  packFilesRepomix,
+} from "./server-toolkit"
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -478,6 +492,17 @@ const VibeBuildRequestSchema = z.object({
       base64: z.string().max(8_000_000),
     })
     .optional(),
+  toolkitOptions: z
+    .object({
+      llmlingua: z.boolean().default(true),
+      caveman: z.boolean().default(true),
+      repomix: z.boolean().default(true),
+      tokensave: z.boolean().default(true),
+      browserUse: z.boolean().default(true),
+      reaAudit: z.boolean().default(true),
+      preferLocal: z.boolean().default(false),
+    })
+    .optional(),
 })
 
 const AnticipateRequestSchema = z.object({
@@ -717,16 +742,129 @@ app.get("/api/health", (_req, res) => {
 app.post("/api/studio/vibe-build", async (req, res) => {
   try {
     const parsed = VibeBuildRequestSchema.parse(req.body)
-    const ai = getAi()
-    const model = resolveFreeTextModel(parsed.model)
-    const thinking = normalizeThinkingLevel(model, parsed.thinkingLevel)
+    const opts = {
+      llmlingua: parsed.toolkitOptions?.llmlingua ?? true,
+      caveman: parsed.toolkitOptions?.caveman ?? true,
+      repomix: parsed.toolkitOptions?.repomix ?? true,
+      tokensave: parsed.toolkitOptions?.tokensave ?? true,
+      browserUse: parsed.toolkitOptions?.browserUse ?? true,
+      reaAudit: parsed.toolkitOptions?.reaAudit ?? true,
+      preferLocal: parsed.toolkitOptions?.preferLocal ?? false,
+    }
 
-    const existingContext = parsed.currentBuild
-      ? `\nCURRENT RUNNING SYSTEM:\nTitle: ${parsed.currentBuild.title}\nSummary: ${parsed.currentBuild.summary ?? ""}\nExisting Files:\n${(parsed.currentBuild.files ?? [])
-          .slice(0, 5)
-          .map((f) => `--- ${f.path} (${f.language}) ---\n${f.content.slice(0, 6000)}`)
-          .join("\n\n")}`
-      : ""
+    // 1. LLMLingua automatic prompt compression
+    const compressed = opts.llmlingua
+      ? compressPromptLLMLingua(parsed.prompt)
+      : {
+          text: parsed.prompt.trim(),
+          originalChars: parsed.prompt.trim().length,
+          compressedChars: parsed.prompt.trim().length,
+          originalTokensEst: Math.max(1, Math.ceil(parsed.prompt.trim().length / 4)),
+          compressedTokensEst: Math.max(1, Math.ceil(parsed.prompt.trim().length / 4)),
+          savedPct: 0,
+          applied: false,
+        }
+
+    // 2. Awesome MCP / Self-Hosted / Awesome automatic discovery
+    const catalogMatch = matchCatalogsForPrompt(parsed.prompt)
+
+    // 3. Browser Use automatic URL snapshot perception (strict SSRF-guarded)
+    let browserContext = ""
+    let urlsFetched = 0
+    let usedBrowserDaemon = false
+    if (opts.browserUse) {
+      const promptUrls = extractUrlsFromPrompt(parsed.prompt)
+      const snapshots: string[] = []
+      for (const u of promptUrls) {
+        try {
+          const snap = await fetchBrowserSnapshot(u)
+          urlsFetched += 1
+          usedBrowserDaemon = usedBrowserDaemon || snap.usedDaemon
+          snapshots.push(
+            `[BROWSER USE SNAPSHOT: ${snap.title} (${snap.finalUrl})]\n${snap.markdown.slice(0, 4500)}`,
+          )
+        } catch {
+          // Skip unreachable or restricted URL cleanly without failing build
+        }
+      }
+      if (snapshots.length > 0) {
+        browserContext = `\n\nREFERENCED WEB PAGES:\n${snapshots.join("\n\n")}`
+      }
+    }
+
+    // 4. MarkItDown automatic conversion for non-image attachments
+    let docContext = ""
+    let markitdownActive = false
+    let markitdownSource: string | undefined
+    let markitdownChars = 0
+    const isImageAttachment = Boolean(
+      parsed.attachment && parsed.attachment.mimeType.toLowerCase().startsWith("image/"),
+    )
+    if (parsed.attachment && !isImageAttachment) {
+      const converted = convertToMarkdownMarkItDown({
+        fileName: parsed.attachment.name,
+        mimeType: parsed.attachment.mimeType,
+        base64: parsed.attachment.base64,
+      })
+      markitdownActive = true
+      markitdownSource = converted.sourceName
+      markitdownChars = converted.outputChars
+      docContext = `\n\nATTACHED DOCUMENT (MarkItDown):\n${converted.markdown.slice(0, 12_000)}`
+    }
+
+    // 5. TokenSave symbol graph + Repomix XML packing for active build context
+    let existingContext = ""
+    let tsGraph = { indexedFiles: 0, symbolCount: 0, graphChars: 0, rawChars: 0 }
+    let repomixStats = { active: false, packedFiles: 0, redactedSecrets: 0 }
+    if (parsed.currentBuild?.files?.length) {
+      const buildFiles = parsed.currentBuild.files.slice(0, 8)
+      const parts: string[] = [
+        `Title: ${parsed.currentBuild.title}`,
+        `Summary: ${parsed.currentBuild.summary ?? ""}`,
+      ]
+      if (opts.tokensave) {
+        const g = buildTokenSaveGraph(buildFiles)
+        tsGraph = {
+          indexedFiles: g.indexedFiles,
+          symbolCount: g.symbolCount,
+          graphChars: g.graphChars,
+          rawChars: g.rawChars,
+        }
+        if (g.summary) parts.push(g.summary)
+      }
+      if (opts.repomix) {
+        const packed = packFilesRepomix(buildFiles, {
+          title: parsed.currentBuild.title,
+          format: "xml",
+          maxCharsPerFile: 4500,
+        })
+        repomixStats = {
+          active: true,
+          packedFiles: packed.packedFiles,
+          redactedSecrets: packed.redactedSecrets,
+        }
+        parts.push(packed.output.slice(0, 20_000))
+      } else {
+        parts.push(
+          buildFiles
+            .slice(0, 5)
+            .map((f) => `--- ${f.path} (${f.language}) ---\n${f.content.slice(0, 4500)}`)
+            .join("\n\n"),
+        )
+      }
+      existingContext = `\n\nCURRENT RUNNING SYSTEM:\n${parts.join("\n\n")}`
+    }
+
+    const recommendedContext = [
+      catalogMatch.matchedMcp.length
+        ? `Relevant MCP tools: ${catalogMatch.matchedMcp.map((m) => m.name).join(", ")}`
+        : "",
+      catalogMatch.matchedSelfHosted.length
+        ? `Open-source alternatives: ${catalogMatch.matchedSelfHosted.map((s) => `${s.name} (replaces ${s.replaces})`).join(", ")}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" | ")
 
     const systemInstruction = `You are CODE RED VIBE ENGINE, an expert AI systems builder internally powered by Blood-grade systems engineering discipline (zero-unsafe execution, explicit typed effects, lexical safety, and surgical incremental verification).
 Your job is to build complete, working, interactive software systems directly inside a browser sandbox from the user's vibe-code prompt.
@@ -734,99 +872,23 @@ MODE: ${parsed.mode}.
 - If MODE is BUILD: build a complete, interactive, self-contained application or tool matching the request.
 - If MODE is REFINE: preserve working parts of the current system and surgically patch or upgrade it according to the prompt.
 - If MODE is EXTEND IDEAS: expand the current system with bold new modules, workflows, visualizations, and controls while keeping state cohesive.
+${recommendedContext ? `\nECOSYSTEM AWARENESS: ${recommendedContext}` : ""}
 
 INTERNAL ENGINEERING STANDARDS:
 - Zero Unsafe: Never use eval(), new Function(), document.write(), or unsafe raw HTML string sinks with untrusted inputs. Always use safe DOM creation (textContent, createElement) or bound state updates.
 - Explicit Effects (needs / fails): Explicitly bound what capabilities the system uses (e.g., needs { State, Canvas, WebCrypto, Audio } and fails { ValidationError, QuotaError }) and enforce clean error handling around every action.
 - Incremental Verification: Include deterministic edge-case guards, finite-state checks, and clean immutable defaults in generated files.
 
-REQUIREMENTS FOR entryHtml:
+${opts.caveman ? `${CAVEMAN_OUTPUT_DIRECTIVE}\n` : ""}REQUIREMENTS FOR entryHtml:
 - Must be a SINGLE complete, valid HTML5 document (<!doctype html><html>...) with inline <style> and inline <script> (no external build step required; avoid broken external scripts).
 - Must render cleanly in dark obsidian (#050507) with crisp typography, responsive layout, zero placeholder alerts, and REAL interactive state (event listeners, local state, interactive controls, charts/canvas/DOM updates).
 - Also provide clean modular files in "files" (including "index.html", plus well-structured source files like "src/App.tsx", "src/effects.blood" or "src/logic.ts", and "README.md" representing the system cleanly for copying & downloading).
-- In "checks", report 3-5 concrete verified invariants (e.g., "[verify] Zero-unsafe DOM & zero eval", "[effects] needs { LocalState, Canvas } · bounded error recovery", "[check] Finite-state bounds verified").
+- In "checks", report 3-5 concrete verified invariants.
 - In "anticipatedNext", ALWAYS anticipate 4 smart follow-up features or upgrades the user is likely to want next for THIS exact build so they can click "+ Add Automatically".`
 
-    const textPrompt = `USER REQUEST (${parsed.mode}):\n${parsed.prompt}${existingContext}`
+    const textPrompt = `USER REQUEST (${parsed.mode}):\n${compressed.text}${docContext}${browserContext}${existingContext}`
 
-    const inputPayload = parsed.attachment
-      ? [
-          {
-            type: "image" as const,
-            mime_type: parsed.attachment.mimeType,
-            data: parsed.attachment.base64,
-          },
-          { type: "text" as const, text: textPrompt },
-        ]
-      : textPrompt
-
-    const { interaction, usedModel, fallbackUsed } = await runInteractionWithFallback(
-      ai,
-      model,
-      parsed.thinkingLevel,
-      (candidateModel, candidateThinking) => ({
-        model: candidateModel,
-        input: inputPayload,
-        system_instruction: systemInstruction,
-        ...(candidateThinking
-          ? { generation_config: { thinking_level: candidateThinking } }
-          : {}),
-        ...(parsed.useSearch ? { tools: [{ type: "google_search" }] } : {}),
-        store: false,
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema: {
-            type: "object",
-            properties: {
-              title: { type: "string", description: "Short clear system title" },
-              summary: { type: "string", description: "1-2 sentence summary of what was built" },
-              entryHtml: {
-                type: "string",
-                description: "Complete self-contained runnable HTML5 document with inline CSS and JS",
-              },
-              checks: {
-                type: "array",
-                items: { type: "string" },
-                description: "3-5 verified engineering & security checks included in this build",
-              },
-              files: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    path: { type: "string" },
-                    language: { type: "string" },
-                    content: { type: "string" },
-                  },
-                  required: ["path", "language", "content"],
-                },
-              },
-              anticipatedNext: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    id: { type: "string" },
-                    title: { type: "string" },
-                    description: { type: "string" },
-                    prompt: {
-                      type: "string",
-                      description: "Exact actionable vibe-code instruction to automatically extend this system",
-                    },
-                    category: { type: "string" },
-                  },
-                  required: ["id", "title", "description", "prompt", "category"],
-                },
-              },
-            },
-            required: ["title", "summary", "entryHtml", "checks", "files", "anticipatedNext"],
-          },
-        },
-      }),
-    )
-
-    const data = parseJsonSafe<{
+    type VibeBuildPayload = {
       title: string
       summary: string
       entryHtml: string
@@ -839,14 +901,211 @@ REQUIREMENTS FOR entryHtml:
         prompt: string
         category: string
       }>
-    }>(interaction.output_text)
+    }
+
+    const llamaCfg = getLlamaCppConfig()
+    let data: VibeBuildPayload | null = null
+    let usedModelLabel = ""
+    let requestedModelLabel = parsed.model || "cr-bloodcore-r4"
+    let fallbackUsed = false
+    let usedLocalLlama = false
+    let sources: Array<{ title?: string; url: string }> = []
+
+    // 6. Optional llama.cpp local inference path (when user prefers local or cloud fails)
+    if (opts.preferLocal && llamaCfg.configured && !isImageAttachment) {
+      const localRes = await callLlamaCppChat({
+        systemInstruction: `${systemInstruction}\nRespond ONLY with valid JSON containing keys: title, summary, entryHtml, checks, files, anticipatedNext.`,
+        userPrompt: textPrompt,
+        jsonMode: true,
+      })
+      if (localRes?.text) {
+        try {
+          data = parseJsonSafe<VibeBuildPayload>(localRes.text)
+          usedModelLabel = `llama.cpp · ${localRes.model}`
+          usedLocalLlama = true
+        } catch {
+          data = null
+        }
+      }
+    }
+
+    if (!data) {
+      const ai = getAi()
+      const model = resolveFreeTextModel(parsed.model)
+      requestedModelLabel = toCodeRedAlias(model)
+
+      const inputPayload =
+        isImageAttachment && parsed.attachment
+          ? [
+              {
+                type: "image" as const,
+                mime_type: parsed.attachment.mimeType,
+                data: parsed.attachment.base64,
+              },
+              { type: "text" as const, text: textPrompt },
+            ]
+          : textPrompt
+
+      try {
+        const result = await runInteractionWithFallback(
+          ai,
+          model,
+          parsed.thinkingLevel,
+          (candidateModel, candidateThinking) => ({
+            model: candidateModel,
+            input: inputPayload,
+            system_instruction: systemInstruction,
+            ...(candidateThinking
+              ? { generation_config: { thinking_level: candidateThinking } }
+              : {}),
+            ...(parsed.useSearch ? { tools: [{ type: "google_search" }] } : {}),
+            store: false,
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema: {
+                type: "object",
+                properties: {
+                  title: { type: "string", description: "Short clear system title" },
+                  summary: { type: "string", description: "1-2 sentence summary of what was built" },
+                  entryHtml: {
+                    type: "string",
+                    description: "Complete self-contained runnable HTML5 document with inline CSS and JS",
+                  },
+                  checks: {
+                    type: "array",
+                    items: { type: "string" },
+                    description: "3-5 verified engineering & security checks included in this build",
+                  },
+                  files: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: {
+                        path: { type: "string" },
+                        language: { type: "string" },
+                        content: { type: "string" },
+                      },
+                      required: ["path", "language", "content"],
+                    },
+                  },
+                  anticipatedNext: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: {
+                        id: { type: "string" },
+                        title: { type: "string" },
+                        description: { type: "string" },
+                        prompt: {
+                          type: "string",
+                          description: "Exact actionable vibe-code instruction to automatically extend this system",
+                        },
+                        category: { type: "string" },
+                      },
+                      required: ["id", "title", "description", "prompt", "category"],
+                    },
+                  },
+                },
+                required: ["title", "summary", "entryHtml", "checks", "files", "anticipatedNext"],
+              },
+            },
+          }),
+        )
+        data = parseJsonSafe<VibeBuildPayload>(result.interaction.output_text)
+        usedModelLabel = toCodeRedAlias(result.usedModel)
+        fallbackUsed = result.fallbackUsed
+        sources = extractCitations(result.interaction.steps as unknown[])
+      } catch (cloudErr) {
+        if (llamaCfg.configured && isRetryableModelError(cloudErr) && !isImageAttachment) {
+          const localFallback = await callLlamaCppChat({
+            systemInstruction: `${systemInstruction}\nRespond ONLY with valid JSON containing keys: title, summary, entryHtml, checks, files, anticipatedNext.`,
+            userPrompt: textPrompt,
+            jsonMode: true,
+          })
+          if (localFallback?.text) {
+            data = parseJsonSafe<VibeBuildPayload>(localFallback.text)
+            usedModelLabel = `llama.cpp · ${localFallback.model}`
+            fallbackUsed = true
+            usedLocalLlama = true
+          } else {
+            throw cloudErr
+          }
+        } else {
+          throw cloudErr
+        }
+      }
+    }
+
+    // 7. REA automatic evidence-first audit on the generated build
+    const reaSource = [
+      data.entryHtml || "",
+      ...(data.files || []).map((f) => f.content || ""),
+    ].join("\n")
+    const reaResult = opts.reaAudit
+      ? analyzeCodeREA(reaSource, data.title || "generated-build")
+      : null
+
+    const mergedChecks = Array.from(
+      new Set([
+        ...(reaResult ? reaResult.verifiedChecks : []),
+        ...(Array.isArray(data.checks) ? data.checks : []),
+      ]),
+    ).slice(0, 8)
 
     res.json({
-      model: toCodeRedAlias(usedModel),
-      requestedModel: toCodeRedAlias(model),
+      model: usedModelLabel,
+      requestedModel: requestedModelLabel,
       fallbackUsed,
       ...data,
-      sources: extractCitations(interaction.steps as unknown[]),
+      checks: mergedChecks,
+      sources,
+      pipeline: {
+        llmlingua: {
+          active: compressed.applied,
+          originalTokensEst: compressed.originalTokensEst,
+          compressedTokensEst: compressed.compressedTokensEst,
+          savedPct: compressed.savedPct,
+        },
+        tokensave: {
+          active: tsGraph.indexedFiles > 0,
+          indexedFiles: tsGraph.indexedFiles,
+          symbolCount: tsGraph.symbolCount,
+          graphChars: tsGraph.graphChars,
+          rawChars: tsGraph.rawChars,
+        },
+        repomix: repomixStats,
+        markitdown: {
+          active: markitdownActive,
+          convertedSource: markitdownSource,
+          outputChars: markitdownChars,
+        },
+        browserUse: {
+          active: urlsFetched > 0,
+          urlsFetched,
+          usedDaemon: usedBrowserDaemon,
+        },
+        caveman: {
+          active: opts.caveman,
+        },
+        rea: {
+          active: Boolean(reaResult),
+          findingsCount: reaResult?.findings.length ?? 0,
+          evidenceCount:
+            (reaResult?.evidence.endpoints.length ?? 0) +
+            (reaResult?.evidence.routes.length ?? 0) +
+            (reaResult?.evidence.eventHandlers.length ?? 0) +
+            (reaResult?.evidence.storageKeys.length ?? 0),
+          riskLevel: reaResult?.riskLevel ?? "clean",
+        },
+        llamaCpp: {
+          configured: llamaCfg.configured,
+          usedLocal: usedLocalLlama,
+        },
+        matchedMcp: catalogMatch.matchedMcp,
+        matchedSelfHosted: catalogMatch.matchedSelfHosted,
+        matchedAwesome: catalogMatch.matchedAwesome,
+      },
     })
   } catch (err) {
     if (err instanceof z.ZodError) {
@@ -1140,6 +1399,18 @@ app.post("/api/studio/creator", async (req, res) => {
     if (parsed.useSearch) tools.push({ type: "google_search" })
     if (parsed.useUrlContext) tools.push({ type: "url_context" })
 
+    const compressedMsg = compressPromptLLMLingua(parsed.message)
+    let browserSnapshotText = ""
+    const creatorUrls = extractUrlsFromPrompt(parsed.message)
+    if (creatorUrls.length > 0 && parsed.useUrlContext) {
+      try {
+        const snap = await fetchBrowserSnapshot(creatorUrls[0])
+        browserSnapshotText = `\n\n[Browser Use Snapshot: ${snap.title}]\n${snap.markdown.slice(0, 4000)}`
+      } catch {
+        // Ignore restricted/unreachable URL
+      }
+    }
+
     const turnContent: Array<
       | { type: "text"; text: string }
       | { type: "image"; mime_type: string; data: string }
@@ -1151,7 +1422,7 @@ app.post("/api/studio/creator", async (req, res) => {
         data: parsed.attachment.base64,
       })
     }
-    turnContent.push({ type: "text", text: parsed.message })
+    turnContent.push({ type: "text", text: `${compressedMsg.text}${browserSnapshotText}` })
 
     const inputSteps =
       parsed.history.length > 0
@@ -1174,7 +1445,14 @@ app.post("/api/studio/creator", async (req, res) => {
           ]
         : parsed.attachment
           ? turnContent
-          : parsed.message
+          : `${compressedMsg.text}${browserSnapshotText}`
+
+    const mergedSystemInstruction = [
+      parsed.systemInstruction?.trim() || "",
+      CAVEMAN_OUTPUT_DIRECTIVE,
+    ]
+      .filter(Boolean)
+      .join("\n\n")
 
     const { interaction, usedModel, fallbackUsed } = await runInteractionWithFallback(
       ai,
@@ -1183,9 +1461,7 @@ app.post("/api/studio/creator", async (req, res) => {
       (candidateModel, candidateThinking) => ({
         model: candidateModel,
         input: inputSteps,
-        ...(parsed.systemInstruction?.trim()
-          ? { system_instruction: parsed.systemInstruction.trim() }
-          : {}),
+        system_instruction: mergedSystemInstruction,
         ...(candidateThinking
           ? { generation_config: { thinking_level: candidateThinking } }
           : {}),
@@ -1615,20 +1891,17 @@ app.post("/api/studio/analyze-doc", async (req, res) => {
           text: promptBody,
         },
       ]
-    } else if (
-      lower.endsWith(".docx") ||
-      lower.endsWith(".xlsx") ||
-      lower.endsWith(".pptx")
-    ) {
-      const extractedText = extractOoxmlText(parsed.base64, parsed.fileName)
-      if (!extractedText) {
-        res.status(400).json({ error: `Could not extract readable text from ${parsed.fileName}.` })
+    } else {
+      const converted = convertToMarkdownMarkItDown({
+        fileName: parsed.fileName,
+        mimeType: parsed.mimeType,
+        base64: parsed.base64,
+      })
+      if (!converted.markdown.trim()) {
+        res.status(400).json({ error: `Could not extract readable Markdown from ${parsed.fileName}.` })
         return
       }
-      inputBlocks = `${promptBody}\n\n--- EXTRACTED DOCUMENT CONTENT (${parsed.fileName}) ---\n${extractedText}`
-    } else {
-      const decoded = Buffer.from(parsed.base64, "base64").toString("utf8").slice(0, 120_000)
-      inputBlocks = `${promptBody}\n\n--- FILE CONTENT (${parsed.fileName}) ---\n${decoded}`
+      inputBlocks = `${promptBody}\n\n--- MARKITDOWN EXTRACT (${parsed.fileName} · ${converted.formatDetected}) ---\n${converted.markdown}`
     }
 
     const { interaction, usedModel, fallbackUsed } = await runInteractionWithFallback(
@@ -1715,6 +1988,143 @@ app.post("/api/studio/publish", (req, res) => {
     }
     res.status(500).json({ error: "Could not publish Code Red URL." })
   }
+})
+
+// ---------------------------------------------------------------------------
+// Code Red Arsenal Toolkit Endpoints (Automatic + Interactive Studio)
+// ---------------------------------------------------------------------------
+app.get("/api/toolkit/status", (_req, res) => {
+  const llama = getLlamaCppConfig()
+  res.json({
+    llamaCpp: {
+      configured: llama.configured,
+      model: llama.configured ? llama.model : null,
+    },
+    browserUseDaemon: {
+      configured: Boolean(process.env.BROWSER_USE_API_URL?.trim()),
+    },
+    builtInEngines: [
+      "llmlingua",
+      "repomix",
+      "markitdown",
+      "browser-use",
+      "awesome-mcp",
+      "awesome-selfhosted",
+      "rea",
+      "caveman",
+      "tokensave",
+      "awesome",
+    ],
+  })
+})
+
+app.post("/api/toolkit/compress", (req, res) => {
+  const schema = z.object({ text: z.string().min(1).max(60_000) })
+  const parsed = schema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: "Provide text to compress." })
+    return
+  }
+  res.json(compressPromptLLMLingua(parsed.data.text))
+})
+
+app.post("/api/toolkit/repomix", (req, res) => {
+  const schema = z.object({
+    title: z.string().max(120).optional(),
+    format: z.enum(["xml", "markdown"]).default("xml"),
+    files: z
+      .array(
+        z.object({
+          path: z.string().min(1).max(200),
+          language: z.string().max(40).default("text"),
+          content: z.string().max(250_000),
+        }),
+      )
+      .min(1)
+      .max(40),
+  })
+  const parsed = schema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: "Provide at least one valid file to pack." })
+    return
+  }
+  const packed = packFilesRepomix(parsed.data.files, {
+    title: parsed.data.title,
+    format: parsed.data.format,
+  })
+  const graph = buildTokenSaveGraph(parsed.data.files)
+  res.json({ ...packed, tokenSaveGraph: graph })
+})
+
+app.post("/api/toolkit/markitdown", (req, res) => {
+  const schema = z.object({
+    fileName: z.string().min(1).max(200),
+    mimeType: z.string().max(120).optional(),
+    contentText: z.string().max(500_000).optional(),
+    base64: z.string().max(12_000_000).optional(),
+  })
+  const parsed = schema.safeParse(req.body)
+  if (!parsed.success || (!parsed.data.contentText && !parsed.data.base64)) {
+    res.status(400).json({ error: "Provide file content or text to convert." })
+    return
+  }
+  res.json(convertToMarkdownMarkItDown(parsed.data))
+})
+
+app.post("/api/toolkit/rea", async (req, res) => {
+  const schema = z.object({
+    targetName: z.string().max(180).optional(),
+    code: z.string().max(300_000).optional(),
+    url: z.string().max(500).optional(),
+  })
+  const parsed = schema.safeParse(req.body)
+  if (!parsed.success || (!parsed.data.code?.trim() && !parsed.data.url?.trim())) {
+    res.status(400).json({ error: "Provide source code or a public http(s) URL to analyze." })
+    return
+  }
+  try {
+    if (parsed.data.url?.trim()) {
+      const snap = await fetchBrowserSnapshot(parsed.data.url.trim())
+      const analysis = analyzeCodeREA(
+        `${snap.markdown}\n${snap.interactiveElements.map((e) => `<${e.tag}>${e.label}</${e.tag}> ${e.href || ""}`).join("\n")}`,
+        snap.finalUrl,
+      )
+      res.json({ ...analysis, snapshotTitle: snap.title, usedDaemon: snap.usedDaemon })
+      return
+    }
+    res.json(analyzeCodeREA(parsed.data.code || "", parsed.data.targetName || "pasted-artifact"))
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : "Could not analyze target." })
+  }
+})
+
+app.post("/api/toolkit/browser-snapshot", async (req, res) => {
+  const schema = z.object({ url: z.string().min(8).max(500) })
+  const parsed = schema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: "Provide a valid http(s) URL." })
+    return
+  }
+  try {
+    const snap = await fetchBrowserSnapshot(parsed.data.url)
+    res.json(snap)
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : "Could not fetch URL." })
+  }
+})
+
+app.post("/api/toolkit/discover", (req, res) => {
+  const schema = z.object({ query: z.string().max(4000).default("") })
+  const parsed = schema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid discovery query." })
+    return
+  }
+  const matches = matchCatalogsForPrompt(parsed.data.query)
+  res.json({
+    ...matches,
+    mcpConfigJson: buildMcpConfigJson(matches.matchedMcp),
+  })
 })
 
 app.get("/api/studio/published", (_req, res) => {

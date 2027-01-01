@@ -29,15 +29,18 @@ import {
   Wand2,
   Wifi,
   WifiOff,
+  Wrench,
   Zap,
 } from "lucide-react"
 import { AiCreatorsStudio } from "./AiCreatorsStudio"
+import { ArsenalStudio } from "./ArsenalStudio"
 import { LiveCommsStudio } from "./LiveCommsStudio"
 import { OracleMatchStudio } from "./OracleMatchStudio"
 import { ThreeArenaStudio } from "./ThreeArenaStudio"
 import { VisualVideoStudio } from "./VisualVideoStudio"
 import { CrimsonGlobeCanvas } from "./ui/crimson-globe-canvas"
 import { ParticleAgent, type ParticleAgentState } from "./ui/particle-agent"
+import type { PipelineTelemetry } from "../data/arsenal"
 import {
   BUILD_PRESETS,
   CODERED_MODELS,
@@ -70,6 +73,7 @@ export type PromptMode =
   | "ORACLE & MATCH"
   | "LIVE COMMS"
   | "3D & ARENA"
+  | "ARSENAL"
 
 export interface SandboxBuild {
   kind: "auth" | "webhook" | "ratelimit" | "custom"
@@ -82,6 +86,7 @@ export interface SandboxBuild {
   checks: string[]
   anticipatedNext?: AnticipatedSuggestion[]
   sources?: Array<{ title?: string; url: string }>
+  pipeline?: PipelineTelemetry
 }
 
 interface PortItem {
@@ -144,6 +149,8 @@ export function CodeRedWorkspace({
     "minimal" | "low" | "medium" | "high"
   >("medium")
   const [useSearch, setUseSearch] = React.useState(false)
+  const [cavemanMode, setCavemanMode] = React.useState(true)
+  const [autoCompress, setAutoCompress] = React.useState(true)
   const [showPresets, setShowPresets] = React.useState(false)
   const [heroVisual, setHeroVisual] = React.useState<"globe" | "agent">("globe")
 
@@ -431,6 +438,15 @@ export function CodeRedWorkspace({
                   },
                 }
               : {}),
+            toolkitOptions: {
+              llmlingua: autoCompress,
+              caveman: cavemanMode,
+              repomix: true,
+              tokensave: true,
+              browserUse: true,
+              reaAudit: true,
+              preferLocal: false,
+            },
           }),
         })
 
@@ -462,6 +478,7 @@ export function CodeRedWorkspace({
           checks: Array.isArray(data.checks) ? data.checks : [],
           anticipatedNext: Array.isArray(data.anticipatedNext) ? data.anticipatedNext : [],
           sources: Array.isArray(data.sources) ? data.sources : [],
+          pipeline: data.pipeline,
         }
 
         setActiveBuild(built)
@@ -490,6 +507,30 @@ export function CodeRedWorkspace({
           )
         }
         appendLog(`Mounted "${built.title}" (${files.length} files · ${resolvedModelName})`)
+        if (built.pipeline) {
+          const p = built.pipeline
+          if (p.llmlingua.active && p.llmlingua.savedPct > 0) {
+            appendLog(`LLMLingua compressed prompt (-${p.llmlingua.savedPct}% est. tokens)`)
+          }
+          if (p.tokensave.active) {
+            appendLog(`TokenSave indexed ${p.tokensave.symbolCount} symbols across ${p.tokensave.indexedFiles} files`)
+          }
+          if (p.repomix.active) {
+            appendLog(`Repomix packed ${p.repomix.packedFiles} files (${p.repomix.redactedSecrets} secret(s) redacted)`)
+          }
+          if (p.markitdown.active && p.markitdown.convertedSource) {
+            appendLog(`MarkItDown converted ${p.markitdown.convertedSource} to Markdown`)
+          }
+          if (p.browserUse.active) {
+            appendLog(`Browser Use fetched ${p.browserUse.urlsFetched} referenced URL(s)`)
+          }
+          if (p.rea.active) {
+            appendLog(`REA audit: ${p.rea.riskLevel} (${p.rea.evidenceCount} evidence signals)`)
+          }
+          if (p.caveman.active) {
+            appendLog("Caveman terse output policy applied")
+          }
+        }
         if (built.anticipatedNext?.length) {
           appendLog(
             `Anticipated ${built.anticipatedNext.length} continue upgrades`,
@@ -529,6 +570,8 @@ export function CodeRedWorkspace({
       appendLog,
       attachment,
       autoChainNext,
+      autoCompress,
+      cavemanMode,
       isBuildingApi,
       mode,
       onManualOverride,
@@ -760,6 +803,30 @@ export function CodeRedWorkspace({
     appendLog(`Downloaded project bundle: ${bundleName}`)
   }
 
+  const handleDownloadRepomix = async () => {
+    if (!activeBuild || activeFiles.length === 0) return
+    try {
+      const res = await fetch("/api/toolkit/repomix", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: activeBuild.title,
+          format: "xml",
+          files: activeFiles,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      const fileName = `${sanitizeFilename(activeBuild.title)}-repomix.xml`
+      downloadTextFile(data.output, fileName, "application/xml;charset=utf-8")
+      appendLog(
+        `Repomix packed ${data.packedFiles} files (${data.estimatedTokens} est. tokens · ${data.redactedSecrets} redacted)`,
+      )
+    } catch (err) {
+      appendLog(`WARNING: ${err instanceof Error ? err.message : "Repomix export failed"}`)
+    }
+  }
+
   const buildPublishHtml = (build: SandboxBuild): string => {
     if (build.entryHtml?.trim()) return build.entryHtml
     const esc = (v: string) =>
@@ -966,6 +1033,7 @@ export function CodeRedWorkspace({
             "ORACLE & MATCH",
             "LIVE COMMS",
             "3D & ARENA",
+            "ARSENAL",
           ] as PromptMode[]
         ).map((tab) => {
           const active = mode === tab
@@ -992,6 +1060,7 @@ export function CodeRedWorkspace({
               {tab === "ORACLE & MATCH" && <Scale className="h-3.5 w-3.5 text-[#ff1f2d]" />}
               {tab === "LIVE COMMS" && <Radio className="h-3.5 w-3.5 text-[#ff1f2d]" />}
               {tab === "3D & ARENA" && <Box className="h-3.5 w-3.5 text-[#ff1f2d]" />}
+              {tab === "ARSENAL" && <Wrench className="h-3.5 w-3.5 text-[#ff1f2d]" />}
               <span>{tab}</span>
               {active && (
                 <span className="absolute inset-x-0 -bottom-[1px] h-[2px] bg-[#ff1f2d]" />
@@ -1020,6 +1089,25 @@ export function CodeRedWorkspace({
 
       {mode === "3D & ARENA" && (
         <ThreeArenaStudio onAgentSignal={onAgentSignal} onLog={appendLog} />
+      )}
+
+      {mode === "ARSENAL" && (
+        <ArsenalStudio
+          onAgentSignal={onAgentSignal}
+          onLog={appendLog}
+          onInjectPrompt={(snippet) => {
+            setPrompt((prev) => {
+              const clean = prev.trim()
+              if (!clean) return snippet
+              return `${clean}\n+ ${snippet}`
+            })
+            setMode("BUILD")
+            appendLog("Added Arsenal boost to build prompt")
+            window.setTimeout(() => {
+              promptInputRef.current?.focus({ preventScroll: true })
+            }, 60)
+          }}
+        />
       )}
 
       {/* Primary Vibe-Coding Workspace */}
@@ -1131,7 +1219,7 @@ export function CodeRedWorkspace({
                 <input
                   ref={imageUploadRef}
                   type="file"
-                  accept="image/png,image/jpeg,image/webp"
+                  accept="image/png,image/jpeg,image/webp,.docx,.xlsx,.pptx,.html,.htm,.csv,.tsv,.json,.xml,.md,.txt"
                   className="hidden"
                   onChange={(e) => {
                     const file = e.target.files?.[0]
@@ -1139,8 +1227,16 @@ export function CodeRedWorkspace({
                     const reader = new FileReader()
                     reader.onload = () => {
                       const base64 = String(reader.result || "").split(",")[1] || ""
-                      setAttachment({ name: file.name, mimeType: file.type, base64 })
-                      appendLog(`Attached reference image: ${file.name}`)
+                      setAttachment({
+                        name: file.name,
+                        mimeType: file.type || "application/octet-stream",
+                        base64,
+                      })
+                      appendLog(
+                        file.type.startsWith("image/")
+                          ? `Attached reference image: ${file.name}`
+                          : `Attached doc for auto MarkItDown conversion: ${file.name}`,
+                      )
                     }
                     reader.readAsDataURL(file)
                     e.target.value = ""
@@ -1181,7 +1277,7 @@ export function CodeRedWorkspace({
                         className="flex w-full items-center gap-2 rounded-[2px] border border-dashed border-zinc-700 px-2.5 py-2 text-left font-mono text-xs text-zinc-200 hover:border-[#ff1f2d] hover:text-white mb-2"
                       >
                         <Upload className="h-3.5 w-3.5 text-[#ff1f2d]" />
-                        <span>Upload UI Screenshot (Multimodal)</span>
+                        <span>Upload Image or Doc (MarkItDown)</span>
                       </button>
 
                       <p className="px-2 py-1 font-mono text-[10px] uppercase tracking-wider text-zinc-500">
@@ -1297,6 +1393,32 @@ export function CodeRedWorkspace({
                 >
                   <Globe className="h-3.5 w-3.5" />
                   <span className="hidden sm:inline">Web Intel</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setAutoCompress((v) => !v)}
+                  title="Automatically compress prompts via LLMLingua"
+                  className={`inline-flex h-9 items-center gap-1 rounded-[4px] border px-2.5 font-mono text-xs transition-colors ${
+                    autoCompress
+                      ? "border-[#ff1f2d]/70 bg-[#ff1f2d]/10 text-zinc-100"
+                      : "border-zinc-700 bg-[#0d0c10] text-zinc-500 hover:text-zinc-200"
+                  }`}
+                >
+                  <span>LLMLingua</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setCavemanMode((v) => !v)}
+                  title="Concise technical output via Caveman mode"
+                  className={`inline-flex h-9 items-center gap-1 rounded-[4px] border px-2.5 font-mono text-xs transition-colors ${
+                    cavemanMode
+                      ? "border-[#ff1f2d]/70 bg-[#ff1f2d]/10 text-zinc-100"
+                      : "border-zinc-700 bg-[#0d0c10] text-zinc-500 hover:text-zinc-200"
+                  }`}
+                >
+                  <span>Caveman</span>
                 </button>
               </div>
 
@@ -1742,6 +1864,15 @@ export function CodeRedWorkspace({
                               <Download className="h-3 w-3 text-[#ff1f2d]" />
                               <span>Download File</span>
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDownloadRepomix()}
+                              title="Pack all build files into a Repomix XML snapshot with secret redaction"
+                              className="inline-flex items-center gap-1 rounded-[2px] border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-200 hover:border-[#ff1f2d] hover:text-white"
+                            >
+                              <Download className="h-3 w-3 text-[#ff1f2d]" />
+                              <span>Repomix XML</span>
+                            </button>
                           </div>
                         )}
                       </div>
@@ -1775,6 +1906,111 @@ export function CodeRedWorkspace({
                           </li>
                         ))}
                       </ul>
+                      {activeBuild.pipeline && (
+                        <div className="space-y-3 border-t border-zinc-800/80 pt-3">
+                          <p className="text-[11px] uppercase tracking-wider text-zinc-400">
+                            Automatic Pipeline Summary
+                          </p>
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] tabular-nums">
+                            <div className="border border-zinc-800 bg-[#0d0c10] p-2">
+                              <div className="text-zinc-500">LLMLingua</div>
+                              <div className="text-zinc-100">
+                                {activeBuild.pipeline.llmlingua.active
+                                  ? `-${activeBuild.pipeline.llmlingua.savedPct}% tokens`
+                                  : "Already compact"}
+                              </div>
+                            </div>
+                            <div className="border border-zinc-800 bg-[#0d0c10] p-2">
+                              <div className="text-zinc-500">TokenSave</div>
+                              <div className="text-zinc-100">
+                                {activeBuild.pipeline.tokensave.active
+                                  ? `${activeBuild.pipeline.tokensave.symbolCount} symbols`
+                                  : "New build"}
+                              </div>
+                            </div>
+                            <div className="border border-zinc-800 bg-[#0d0c10] p-2">
+                              <div className="text-zinc-500">Repomix</div>
+                              <div className="text-zinc-100">
+                                {activeBuild.pipeline.repomix.active
+                                  ? `${activeBuild.pipeline.repomix.packedFiles} packed`
+                                  : "Ready to export"}
+                              </div>
+                            </div>
+                            <div className="border border-zinc-800 bg-[#0d0c10] p-2">
+                              <div className="text-zinc-500">REA Audit</div>
+                              <div className="text-zinc-100">
+                                {activeBuild.pipeline.rea.riskLevel} · {activeBuild.pipeline.rea.evidenceCount} signals
+                              </div>
+                            </div>
+                          </div>
+
+                          {activeBuild.pipeline.matchedMcp.length > 0 && (
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+                                  Matched MCP Servers
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const mcpServers: Record<string, { command: string; args: string[] }> = {}
+                                    for (const s of activeBuild.pipeline!.matchedMcp) {
+                                      mcpServers[s.name] = { command: s.command, args: s.args }
+                                    }
+                                    downloadTextFile(
+                                      JSON.stringify({ mcpServers }, null, 2),
+                                      "mcp.json",
+                                      "application/json",
+                                    )
+                                  }}
+                                  className="text-[10px] text-[#ff4b57] hover:text-white"
+                                >
+                                  Download mcp.json
+                                </button>
+                              </div>
+                              <p className="text-[11px] text-zinc-300">
+                                {activeBuild.pipeline.matchedMcp.map((m) => m.name).join(" · ")}
+                              </p>
+                            </div>
+                          )}
+
+                          {activeBuild.pipeline.matchedSelfHosted.length > 0 && (
+                            <div className="space-y-1">
+                              <p className="text-[10px] uppercase tracking-wider text-zinc-500">
+                                Open-Source Self-Hosted Alternatives
+                              </p>
+                              <p className="text-[11px] text-zinc-300">
+                                {activeBuild.pipeline.matchedSelfHosted
+                                  .map((s) => `${s.name} (replaces ${s.replaces})`)
+                                  .join(" · ")}
+                              </p>
+                            </div>
+                          )}
+
+                          {activeBuild.pipeline.matchedAwesome.length > 0 && (
+                            <div className="space-y-1">
+                              <p className="text-[10px] uppercase tracking-wider text-zinc-500">
+                                Curated Awesome Lists
+                              </p>
+                              <div className="flex flex-wrap gap-2">
+                                {activeBuild.pipeline.matchedAwesome.map((a) => (
+                                  <a
+                                    key={a.id}
+                                    href={a.repoUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-[11px] text-zinc-300 hover:text-white"
+                                  >
+                                    <span>{a.title}</span>
+                                    <ExternalLink className="h-3 w-3" />
+                                  </a>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       {activeBuild.sources && activeBuild.sources.length > 0 && (
                         <div>
                           <p className="mt-3 mb-1.5 text-[10px] uppercase tracking-wider text-zinc-500">
