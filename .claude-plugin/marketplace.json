@@ -1,0 +1,91 @@
+{
+  "name": "aetheris-toolkit",
+  "description": "Reviewed open-source Claude tools, each locked to one commit.",
+  "owner": {
+    "name": "Aetheris"
+  },
+  "plugins": [
+    {
+      "name": "hallmark",
+      "description": "Design review that removes the AI-generated look from pages.",
+      "source": {
+        "source": "git-subdir",
+        "url": "nutlope/hallmark",
+        "path": "skills/hallmark",
+        "sha": "04977e15f3dfd6ee4b74c887dac3eb52665d6c92"
+      },
+      "license": "MIT",
+      "strict": false,
+      "skills": [
+        "./"
+      ]
+    },
+    {
+      "name": "diagram-design",
+      "description": "Editorial diagrams as self-contained HTML and SVG.",
+      "source": {
+        "source": "github",
+        "repo": "cathrynlavery/diagram-design",
+        "sha": "d11bed3ec1e1da14d7c35999b493090a4f28f69a"
+      },
+      "license": "MIT"
+    },
+    {
+      "name": "seo-audit-suite",
+      "description": "SEO and AI search audits.",
+      "source": {
+        "source": "github",
+        "repo": "AgriciDaniel/claude-seo",
+        "sha": "16d479239eaa83f1e2da6a2c8ad088f673c7a280"
+      },
+      "license": "MIT"
+    },
+    {
+      "name": "graphify",
+      "description": "Knowledge graph of a codebase.",
+      "source": {
+        "source": "git-subdir",
+        "url": "safishamsi/graphify",
+        "path": "skills/graphify",
+        "sha": "6f8b2d1da28a9b53b7282ea2bfdaa90f1032f770"
+      },
+      "license": "Apache-2.0",
+      "strict": false,
+      "skills": [
+        "./"
+      ]
+    },
+    {
+      "name": "bughunter",
+      "description": "Security testing skills. Use only on systems Aetheris owns or has written permission to test. Off by default.",
+      "source": {
+        "source": "github",
+        "repo": "elementalsouls/Claude-BugHunter",
+        "sha": "894920fba4f12c4a17f22dfa5bfd136762866007"
+      },
+      "license": "MIT"
+    },
+    {
+      "name": "trading-skills-analysis",
+      "description": "Stock market research skills. Places no trades. Off by default.",
+      "source": {
+        "source": "git-subdir",
+        "url": "tradermonty/claude-trading-skills",
+        "path": "plugins/analysis",
+        "sha": "3235bc6cc4dcafa175dc873a7cf0a2bb6d5c2ec0"
+      },
+      "license": "MIT"
+    },
+    {
+      "name": "trading-skills-backtesting",
+      "description": "Strategy backtest skills. Places no trades. Off by default.",
+      "source": {
+        "source": "git-subdir",
+        "url": "tradermonty/claude-trading-skills",
+        "path": "plugins/backtesting",
+        "sha": "3235bc6cc4dcafa175dc873a7cf0a2bb6d5c2ec0"
+      },
+      "license": "MIT"
+    }
+  ]
+}
