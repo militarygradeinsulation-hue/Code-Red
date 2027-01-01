@@ -181,6 +181,15 @@ export function CodeRedWorkspace({
   const [probeAlert, setProbeAlert] = React.useState(false)
   const [logs, setLogs] = React.useState<string[]>(INITIAL_LOGS)
 
+  // Publish to Custom Code Red URL (/cr/<slug>)
+  const [customSlugInput, setCustomSlugInput] = React.useState("")
+  const [publishing, setPublishing] = React.useState(false)
+  const [publishedPath, setPublishedPath] = React.useState<string | null>(null)
+  const [publishCopied, setPublishCopied] = React.useState(false)
+  const [publishedDeployments, setPublishedDeployments] = React.useState<
+    Array<{ slug: string; path: string; title: string; publishedAt: string }>
+  >([])
+
   // Proactive Anticipation & Auto-Continue Engine
   const [suggestions, setSuggestions] = React.useState<AnticipatedSuggestion[]>([])
   const [anticipating, setAnticipating] = React.useState(false)
@@ -215,6 +224,36 @@ export function CodeRedWorkspace({
     if (recoveryCount <= 0) return
     appendLog("Recovered cleanly from crash checkpoint")
   }, [recoveryCount, appendLog])
+
+  React.useEffect(() => {
+    let active = true
+    void fetch("/api/studio/published")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { items?: Array<{ slug: string; path: string; title: string; publishedAt: string }> } | null) => {
+        if (active && Array.isArray(data?.items)) {
+          setPublishedDeployments(data.items.slice(0, 8))
+        }
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
+
+  React.useEffect(() => {
+    if (!activeBuild) {
+      setPublishedPath(null)
+      setCustomSlugInput("")
+      return
+    }
+    const baseSlug = activeBuild.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32)
+    setCustomSlugInput(baseSlug || "codered-app")
+    setPublishedPath(null)
+  }, [activeBuild])
 
   React.useEffect(() => {
     if (!externalBuild) return
@@ -701,6 +740,110 @@ export function CodeRedWorkspace({
       "application/json",
     )
     appendLog(`Downloaded project bundle: ${bundleName}`)
+  }
+
+  const buildPublishHtml = (build: SandboxBuild): string => {
+    if (build.entryHtml?.trim()) return build.entryHtml
+    const esc = (v: string) =>
+      v
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+    return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${esc(build.title)}</title>
+<style>
+  body { margin:0; padding:24px; background:#050507; color:#f4f4f5; font-family:ui-monospace,Menlo,monospace; }
+  .wrap { max-width:920px; margin:0 auto; }
+  .tag { display:inline-block; background:#ff1f2d; color:#050507; font-weight:700; font-size:11px; padding:4px 8px; border-radius:2px; text-transform:uppercase; }
+  h1 { margin:12px 0 6px; font-size:24px; color:#fff; }
+  p { color:#a1a1aa; font-size:13px; line-height:1.5; }
+  .checks { display:grid; gap:8px; margin:18px 0; }
+  .chk { border:1px solid #27272a; background:#0c0c10; padding:10px 12px; font-size:12px; color:#34d399; border-radius:2px; }
+  pre { background:#09090d; border:1px solid #27272a; padding:16px; border-radius:4px; overflow:auto; font-size:12px; line-height:1.55; color:#e4e4e7; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <span class="tag">Code Red Module</span>
+    <h1>${esc(build.title)}</h1>
+    <p>${esc(build.summary || build.prompt)}</p>
+    <div class="checks">${build.checks.map((c) => `<div class="chk">✓ ${esc(c)}</div>`).join("")}</div>
+    <pre><code>${esc(build.code)}</code></pre>
+  </div>
+</body>
+</html>`
+  }
+
+  const handlePublishActiveBuild = async () => {
+    if (!activeBuild || publishing) return
+    setPublishing(true)
+    setBuildError(null)
+    appendLog(`Publishing "${activeBuild.title}" to custom Code Red URL...`)
+    onSignalRef.current({
+      state: "thinking",
+      note: `Publishing ${activeBuild.title}...`,
+      ripple: true,
+    })
+
+    try {
+      const res = await fetch("/api/studio/publish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: activeBuild.title,
+          summary: activeBuild.summary || activeBuild.prompt.slice(0, 220),
+          customSlug: customSlugInput.trim() || undefined,
+          entryHtml: buildPublishHtml(activeBuild),
+          model: selectedModel,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+
+      setPublishedPath(data.path)
+      setCustomSlugInput(data.slug)
+      setPublishedDeployments((prev) => [
+        {
+          slug: data.slug,
+          path: data.path,
+          title: data.title,
+          publishedAt: data.publishedAt,
+        },
+        ...prev.filter((d) => d.slug !== data.slug).slice(0, 7),
+      ])
+      appendLog(`Published live at ${data.path}`)
+      onSignalRef.current({
+        state: "speaking",
+        note: `Live at ${data.path}`,
+        ripple: true,
+        durationMs: 2600,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to publish Code Red URL"
+      setBuildError(msg)
+      appendLog(`WARNING: ${msg}`)
+    } finally {
+      setPublishing(false)
+    }
+  }
+
+  const publishedFullUrl =
+    publishedPath && typeof window !== "undefined"
+      ? `${window.location.origin}${publishedPath}`
+      : publishedPath
+
+  const handleCopyPublishedUrl = async () => {
+    if (!publishedFullUrl) return
+    if (await copyToClipboard(publishedFullUrl)) {
+      setPublishCopied(true)
+      appendLog(`Copied live URL: ${publishedPath}`)
+      window.setTimeout(() => setPublishCopied(false), 1800)
+    }
   }
 
   const effectiveState = manualOverride ?? (voiceActive ? "voice" : agentState)
@@ -1594,6 +1737,72 @@ export function CodeRedWorkspace({
                       )}
                     </div>
                   )}
+
+                  {activeBuild && (
+                    <div className="relative z-10 mt-3 rounded-[2px] border border-zinc-800/90 bg-[#0b0a0e] p-2.5 font-mono text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+                            Code Red URL
+                          </span>
+                          <div className="flex items-center rounded-[2px] border border-zinc-800 bg-[#050507] px-2 py-1 focus-within:border-[#ff1f2d]">
+                            <span className="text-zinc-500 select-none">/cr/</span>
+                            <input
+                              type="text"
+                              value={customSlugInput}
+                              onChange={(e) =>
+                                setCustomSlugInput(
+                                  e.target.value
+                                    .toLowerCase()
+                                    .replace(/[^a-z0-9-]/g, ""),
+                                )
+                              }
+                              placeholder="custom-slug"
+                              aria-label="Custom Code Red URL slug"
+                              className="w-36 bg-transparent text-zinc-100 placeholder:text-zinc-600 focus:outline-none"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handlePublishActiveBuild()}
+                            disabled={publishing}
+                            className="inline-flex items-center gap-1.5 rounded-[2px] bg-[#ff1f2d] px-3 py-1 font-bold uppercase tracking-wider text-[#050507] hover:bg-[#ff3845] disabled:opacity-60 transition-colors"
+                          >
+                            <Globe className="h-3 w-3" />
+                            <span>{publishing ? "Publishing..." : publishedPath ? "Republish" : "Publish URL"}</span>
+                          </button>
+                        </div>
+
+                        {publishedFullUrl && publishedPath && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <a
+                              href={publishedFullUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title="Open published Code Red build in a new browser tab"
+                              className="inline-flex items-center gap-1.5 rounded-[2px] border border-[#ff1f2d]/70 bg-[#ff1f2d]/15 px-2.5 py-1 font-semibold text-red-200 hover:bg-[#ff1f2d] hover:text-[#050507] transition-colors"
+                            >
+                              <Globe className="h-3 w-3 shrink-0" />
+                              <span className="truncate max-w-[200px]">{publishedPath}</span>
+                              <ExternalLink className="h-3 w-3 shrink-0" />
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyPublishedUrl()}
+                              className="inline-flex items-center gap-1 rounded-[2px] border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-200 hover:border-zinc-500"
+                            >
+                              {publishCopied ? (
+                                <Check className="h-3 w-3 text-emerald-400" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                              <span>{publishCopied ? "Copied" : "Copy URL"}</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1678,6 +1887,29 @@ export function CodeRedWorkspace({
             </div>
           </div>
         </>
+      )}
+
+      {publishedDeployments.length > 0 && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-[4px] border border-zinc-800/80 bg-[#070709] px-3 py-2 font-mono text-[11px]">
+          <span className="text-[10px] uppercase tracking-[0.14em] text-zinc-500">
+            Published Code Red URLs
+          </span>
+          {publishedDeployments.map((item) => (
+            <a
+              key={item.slug}
+              href={item.path}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={`Open ${item.title} in a new browser tab`}
+              className="inline-flex items-center gap-1.5 rounded-[2px] border border-zinc-800 bg-[#0d0c10] px-2.5 py-1 text-zinc-200 hover:border-[#ff1f2d] hover:text-white transition-colors"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-[#ff1f2d]" />
+              <span className="truncate max-w-[140px]">{item.title}</span>
+              <span className="text-zinc-500">{item.path}</span>
+              <ExternalLink className="h-3 w-3 text-[#ff3b4a]" />
+            </a>
+          ))}
+        </div>
       )}
 
       {/* Subtle status footer strip */}

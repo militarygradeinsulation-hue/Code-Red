@@ -1,5 +1,6 @@
 import "dotenv/config"
 import express from "express"
+import crypto from "node:crypto"
 import fs from "node:fs"
 import http from "node:http"
 import path from "node:path"
@@ -615,6 +616,92 @@ const AnalyzeDocSchema = z.object({
   question: z.string().max(4000).optional(),
   outputMode: z.enum(["summary", "extract", "qa"]).default("summary"),
 })
+
+const PublishSchema = z.object({
+  title: z.string().min(1).max(120),
+  summary: z.string().max(600).optional(),
+  customSlug: z.string().max(60).optional(),
+  entryHtml: z.string().min(1).max(2_000_000),
+  model: z.string().max(60).optional(),
+})
+
+interface PublishedSystem {
+  slug: string
+  title: string
+  summary: string
+  entryHtml: string
+  model: string
+  publishedAt: string
+  views: number
+}
+
+const PUBLISH_STORE_PATH = path.resolve(__dirname, ".codered-published.json")
+const publishedStore = new Map<string, PublishedSystem>()
+
+function loadPublishedStore() {
+  try {
+    if (!fs.existsSync(PUBLISH_STORE_PATH)) return
+    const raw = fs.readFileSync(PUBLISH_STORE_PATH, "utf8")
+    const list = JSON.parse(raw) as PublishedSystem[]
+    if (!Array.isArray(list)) return
+    for (const item of list) {
+      if (item && typeof item.slug === "string" && typeof item.entryHtml === "string") {
+        publishedStore.set(item.slug, item)
+      }
+    }
+  } catch {
+    // Ignore unreadable initial publish store
+  }
+}
+
+function savePublishedStore() {
+  try {
+    const items = Array.from(publishedStore.values())
+      .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt))
+      .slice(0, 250)
+    const tmp = `${PUBLISH_STORE_PATH}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(items), "utf8")
+    fs.renameSync(tmp, PUBLISH_STORE_PATH)
+  } catch {
+    // Non-fatal persistence error
+  }
+}
+
+loadPublishedStore()
+
+function sanitizePublishSlug(rawSlug?: string, fallbackTitle?: string): string {
+  const hasExplicit = Boolean(rawSlug && rawSlug.trim())
+  const seed = (hasExplicit ? rawSlug! : fallbackTitle || "system")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 42)
+  let base = seed.length >= 3 ? seed : `cr-${seed || "system"}`
+  if (["api", "assets", "src", "public", "new", "admin", "index"].includes(base)) {
+    base = `${base}-live`
+  }
+  if (!hasExplicit) {
+    return `${base}-${crypto.randomBytes(2).toString("hex")}`
+  }
+  return base
+}
+
+function escapeHtmlText(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+}
+
+function escapeHtmlAttr(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+}
 
 const app = express()
 app.use(express.json({ limit: "25mb" }))
@@ -1594,6 +1681,155 @@ app.post("/api/studio/analyze-doc", async (req, res) => {
     const { status, message } = extractErrorDetails(err)
     res.status(status).json({ error: message })
   }
+})
+
+app.post("/api/studio/publish", (req, res) => {
+  try {
+    const parsed = PublishSchema.parse(req.body)
+    const slug = sanitizePublishSlug(parsed.customSlug, parsed.title)
+    const item: PublishedSystem = {
+      slug,
+      title: parsed.title.trim(),
+      summary: (parsed.summary ?? "").trim(),
+      entryHtml: parsed.entryHtml,
+      model: parsed.model?.trim() || "cr-bloodcore-r4",
+      publishedAt: new Date().toISOString(),
+      views: publishedStore.get(slug)?.views ?? 0,
+    }
+    publishedStore.set(slug, item)
+    savePublishedStore()
+
+    res.json({
+      slug: item.slug,
+      path: `/cr/${item.slug}`,
+      title: item.title,
+      summary: item.summary,
+      model: item.model,
+      publishedAt: item.publishedAt,
+      views: item.views,
+    })
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      res.status(400).json({ error: err.issues[0]?.message || "Invalid publish payload" })
+      return
+    }
+    res.status(500).json({ error: "Could not publish Code Red URL." })
+  }
+})
+
+app.get("/api/studio/published", (_req, res) => {
+  const items = Array.from(publishedStore.values())
+    .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt))
+    .slice(0, 40)
+    .map((item) => ({
+      slug: item.slug,
+      path: `/cr/${item.slug}`,
+      title: item.title,
+      summary: item.summary,
+      model: item.model,
+      publishedAt: item.publishedAt,
+      views: item.views,
+    }))
+  res.json({ items })
+})
+
+app.get("/cr/:slug", (req, res) => {
+  const rawSlug = String(req.params.slug || "").toLowerCase()
+  if (!/^[a-z0-9][a-z0-9-]{1,58}[a-z0-9]$/.test(rawSlug)) {
+    res.status(404).type("html").send(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Code Red · Not Found</title>
+<style>body{margin:0;background:#050507;color:#f4f4f5;font-family:ui-monospace,Menlo,monospace;display:grid;place-items:center;min-height:100vh}
+.card{border:1px solid #27272a;background:#0b0b0f;padding:28px;border-radius:4px;max-width:460px;text-align:center}
+.tag{color:#ff1f2d;font-size:12px;letter-spacing:.15em;text-transform:uppercase}
+a{display:inline-block;margin-top:16px;padding:8px 14px;background:#ff1f2d;color:#050507;font-weight:700;text-decoration:none;border-radius:2px;font-size:12px}</style></head>
+<body><div class="card"><div class="tag">Code Red // 404</div><h2>Deployment Not Found</h2><p style="color:#a1a1aa;font-size:13px">No published Code Red system exists at this URL.</p><a href="/">Open Code Red Builder</a></div></body></html>`)
+    return
+  }
+
+  const item = publishedStore.get(rawSlug)
+  if (!item) {
+    res.status(404).type("html").send(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Code Red · Not Found</title>
+<style>body{margin:0;background:#050507;color:#f4f4f5;font-family:ui-monospace,Menlo,monospace;display:grid;place-items:center;min-height:100vh}
+.card{border:1px solid #27272a;background:#0b0b0f;padding:28px;border-radius:4px;max-width:460px;text-align:center}
+.tag{color:#ff1f2d;font-size:12px;letter-spacing:.15em;text-transform:uppercase}
+a{display:inline-block;margin-top:16px;padding:8px 14px;background:#ff1f2d;color:#050507;font-weight:700;text-decoration:none;border-radius:2px;font-size:12px}</style></head>
+<body><div class="card"><div class="tag">Code Red // 404</div><h2>Deployment Not Found</h2><p style="color:#a1a1aa;font-size:13px">No published Code Red system exists at /cr/${escapeHtmlText(rawSlug)}.</p><a href="/">Open Code Red Builder</a></div></body></html>`)
+    return
+  }
+
+  item.views += 1
+  savePublishedStore()
+
+  const safeTitle = escapeHtmlText(item.title)
+  const safeSlug = escapeHtmlText(item.slug)
+  const safeSrcDoc = escapeHtmlAttr(item.entryHtml)
+
+  res.setHeader("Content-Type", "text/html; charset=utf-8")
+  res.setHeader("X-Content-Type-Options", "nosniff")
+  res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${safeTitle} · Code Red Live</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; height: 100%; background: #050507; color: #f4f4f5; overflow: hidden; }
+    .cr-bar {
+      height: 38px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 14px;
+      background: #09090d;
+      border-bottom: 1px solid #27272a;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+    }
+    .cr-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .cr-dot { width: 8px; height: 8px; border-radius: 999px; background: #ff1f2d; box-shadow: 0 0 8px #ff1f2d; flex-shrink: 0; }
+    .cr-badge { color: #ff2d3a; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; flex-shrink: 0; }
+    .cr-title { color: #fafafa; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .cr-slug { color: #71717a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .cr-back {
+      color: #e4e4e7;
+      text-decoration: none;
+      border: 1px solid #3f3f46;
+      background: #141418;
+      padding: 4px 10px;
+      border-radius: 2px;
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      flex-shrink: 0;
+    }
+    .cr-back:hover { border-color: #ff1f2d; color: #ffffff; }
+    iframe {
+      display: block;
+      width: 100%;
+      height: calc(100vh - 38px);
+      border: 0;
+      background: #050507;
+    }
+  </style>
+</head>
+<body>
+  <header class="cr-bar">
+    <div class="cr-left">
+      <span class="cr-dot" aria-hidden="true"></span>
+      <span class="cr-badge">CODE RED // LIVE</span>
+      <span class="cr-title">${safeTitle}</span>
+      <span class="cr-slug">/cr/${safeSlug}</span>
+    </div>
+    <a class="cr-back" href="/">Open Builder</a>
+  </header>
+  <iframe title="${safeTitle}" sandbox="allow-scripts allow-forms" srcdoc="${safeSrcDoc}"></iframe>
+</body>
+</html>`)
 })
 
 async function attachLiveWebSocketBridge(
