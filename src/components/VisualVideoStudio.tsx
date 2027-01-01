@@ -306,6 +306,9 @@ export function VisualVideoStudio({ onAgentSignal, onLog }: VisualVideoStudioPro
         setParsedSvg(null)
       }
       setArtifact(nextArtifact)
+      if (data.fallbackUsed) {
+        onLog("Primary engine busy — rendered via lower-tier fallback engine")
+      }
       onLog(`Rendered ${data.title} (${data.width}x${data.height})`)
       onAgentSignal({
         state: "speaking",

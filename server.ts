@@ -89,11 +89,24 @@ function toCodeRedAlias(upstreamModel: string): string {
   return FREE_TO_ALIAS[upstreamModel] ?? "cr-crimson-pulse"
 }
 
+const MODEL_FALLBACK_ORDER: Record<string, string[]> = {
+  "gemini-4-hydrogen": ["gemini-4-hydrogen", "gemini-helium", "gemini-3.5-flash-lite"],
+  "gemini-helium": ["gemini-helium", "gemini-3.5-flash-lite"],
+  "gemini-3.5-flash-lite": ["gemini-3.5-flash-lite", "gemini-helium"],
+}
+
+function getFallbackChain(primaryModel: string): string[] {
+  return MODEL_FALLBACK_ORDER[primaryModel] ?? [primaryModel, "gemini-helium", "gemini-3.5-flash-lite"]
+}
+
 function normalizeThinkingLevel(
   model: string,
   requested?: string,
 ): "minimal" | "low" | "medium" | "high" | undefined {
   if (!requested) return undefined
+  if (model === "gemini-3.5-flash-lite") {
+    return "minimal"
+  }
   if (requested === "minimal" && model === "gemini-4-hydrogen") {
     return "low"
   }
@@ -108,6 +121,154 @@ function normalizeThinkingLevel(
   return undefined
 }
 
+function sanitizeModelNamesInMessage(msg: string): string {
+  return msg
+    .replace(/models\/gemini-4-hydrogen|gemini-4-hydrogen/gi, "BloodCore R4")
+    .replace(/models\/gemini-helium|gemini-helium/gi, "Crimson Pulse")
+    .replace(/models\/gemini-3\.5-flash-lite|gemini-3\.5-flash-lite/gi, "Silent Byte")
+    .replace(/models\/gemini-3\.8-flash(?:-lite)?-tts|gemini-3\.8-flash(?:-lite)?-tts/gi, "Vox Synth")
+    .replace(/models\/gemini-3\.5-transcribe(?:-live)?|gemini-3\.5-transcribe(?:-live)?/gi, "TapWire STT")
+    .replace(/models\/gemini-decision-[12]|gemini-decision-[12]/gi, "Sovereign Oracle")
+    .replace(/models\/gemini-embedding-2|gemini-embedding-2/gi, "Vector Cipher")
+}
+
+function getErrorStatus(err: unknown): number {
+  const anyErr = err as {
+    status?: number
+    statusCode?: number
+    error?: { code?: number }
+  }
+  const rawStatus = anyErr?.status || anyErr?.statusCode || anyErr?.error?.code || 500
+  return typeof rawStatus === "number" && rawStatus >= 400 && rawStatus < 600
+    ? rawStatus
+    : 500
+}
+
+function isRetryableModelError(err: unknown): boolean {
+  const status = getErrorStatus(err)
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true
+  }
+  const anyErr = err as {
+    message?: string
+    error?: { message?: string; status?: string }
+  }
+  const msg = `${anyErr?.error?.status ?? ""} ${anyErr?.error?.message ?? ""} ${anyErr?.message ?? ""}`
+  return /(?:503|429|502|504|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|try again later|temporarily|rate limit|capacity|deadline exceeded)/i.test(
+    msg,
+  )
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+interface InteractionResult {
+  id?: string
+  output_text?: string
+  output_audio?: { data?: string; mime_type?: string }
+  steps?: unknown[]
+}
+
+const modelCooldownUntil = new Map<string, number>()
+const SATURATION_COOLDOWN_MS = 120_000
+
+async function runInteractionWithFallback(
+  client: GoogleGenAI,
+  primaryModel: string,
+  requestedThinking: string | undefined,
+  buildRequest: (
+    candidateModel: string,
+    thinking: "minimal" | "low" | "medium" | "high" | undefined,
+  ) => Record<string, unknown>,
+): Promise<{
+  interaction: InteractionResult
+  usedModel: string
+  primaryModel: string
+  fallbackUsed: boolean
+}> {
+  const rawChain = getFallbackChain(primaryModel)
+  const now = Date.now()
+  // Skip tiers known to be saturated within the 2-minute window (always keep final tier available)
+  const chain = rawChain.filter((m, idx) => {
+    if (idx === rawChain.length - 1) return true
+    const until = modelCooldownUntil.get(m) ?? 0
+    return now >= until
+  })
+  let lastErr: unknown
+
+  for (let i = 0; i < chain.length; i++) {
+    const candidate = chain[i]
+    const hasNextTier = i + 1 < chain.length
+    const thinking = normalizeThinkingLevel(candidate, requestedThinking)
+    const maxAttemptsForTier = hasNextTier ? 1 : 2
+
+    for (let attempt = 0; attempt < maxAttemptsForTier; attempt++) {
+      try {
+        const reqPayload = {
+          ...buildRequest(candidate, thinking),
+          stream: false,
+        } as Parameters<GoogleGenAI["interactions"]["create"]>[0] & { stream: false }
+
+        const interactionPromise = client.interactions.create(
+          reqPayload,
+        ) as unknown as Promise<InteractionResult>
+        if (hasNextTier) {
+          interactionPromise.catch(() => {})
+        }
+
+        const interaction = hasNextTier
+          ? await Promise.race<InteractionResult>([
+              interactionPromise,
+              new Promise<never>((_, reject) =>
+                setTimeout(() => {
+                  const timeoutErr = new Error(
+                    `${candidate} timed out under high demand`,
+                  ) as Error & { status?: number }
+                  timeoutErr.status = 503
+                  reject(timeoutErr)
+                }, 25_000),
+              ),
+            ])
+          : await interactionPromise
+
+        modelCooldownUntil.delete(candidate)
+        if (candidate !== primaryModel) {
+          console.info(
+            `[Code Red Fallback] ${primaryModel} saturated -> succeeded on ${candidate}`,
+          )
+        }
+        return {
+          interaction,
+          usedModel: candidate,
+          primaryModel,
+          fallbackUsed: candidate !== primaryModel,
+        }
+      } catch (err) {
+        lastErr = err
+        if (!isRetryableModelError(err)) {
+          throw err
+        }
+        if (hasNextTier) {
+          modelCooldownUntil.set(candidate, Date.now() + SATURATION_COOLDOWN_MS)
+        }
+        if (attempt + 1 < maxAttemptsForTier) {
+          await sleep(450)
+          continue
+        }
+        if (hasNextTier) {
+          console.warn(
+            `[Code Red Fallback] ${candidate} returned ${getErrorStatus(err)}; falling back to ${chain[i + 1]}`,
+          )
+          await sleep(120)
+        }
+      }
+    }
+  }
+
+  throw lastErr
+}
+
 function extractErrorDetails(err: unknown): { status: number; message: string } {
   const anyErr = err as {
     status?: number
@@ -115,8 +276,9 @@ function extractErrorDetails(err: unknown): { status: number; message: string } 
     message?: string
     error?: { code?: number; message?: string; status?: string }
   }
-  const rawMsg =
-    anyErr?.error?.message || anyErr?.message || "Unexpected Code Red engine error"
+  const rawMsg = sanitizeModelNamesInMessage(
+    anyErr?.error?.message || anyErr?.message || "Unexpected Code Red engine error",
+  )
   const rawStatus = anyErr?.status || anyErr?.statusCode || anyErr?.error?.code || 500
   const status =
     typeof rawStatus === "number" && rawStatus >= 400 && rawStatus < 600
@@ -138,7 +300,13 @@ function extractErrorDetails(err: unknown): { status: number; message: string } 
   if (status === 429) {
     return {
       status: 429,
-      message: "Engine rate limit reached. Retry in a few seconds or switch to Silent Byte.",
+      message: "All Code Red engines are temporarily rate-limited. Retry in a few seconds.",
+    }
+  }
+  if (status === 503) {
+    return {
+      status: 503,
+      message: "All Code Red fallback tiers are temporarily busy. Please retry in a moment.",
     }
   }
   return { status, message: rawMsg }
@@ -505,64 +673,71 @@ REQUIREMENTS FOR entryHtml:
         ]
       : textPrompt
 
-    const interaction = await ai.interactions.create({
+    const { interaction, usedModel, fallbackUsed } = await runInteractionWithFallback(
+      ai,
       model,
-      input: inputPayload,
-      system_instruction: systemInstruction,
-      ...(thinking ? { generation_config: { thinking_level: thinking } } : {}),
-      ...(parsed.useSearch ? { tools: [{ type: "google_search" }] } : {}),
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            title: { type: "string", description: "Short clear system title" },
-            summary: { type: "string", description: "1-2 sentence summary of what was built" },
-            entryHtml: {
-              type: "string",
-              description: "Complete self-contained runnable HTML5 document with inline CSS and JS",
-            },
-            checks: {
-              type: "array",
-              items: { type: "string" },
-              description: "3-5 verified engineering & security checks included in this build",
-            },
-            files: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  path: { type: "string" },
-                  language: { type: "string" },
-                  content: { type: "string" },
-                },
-                required: ["path", "language", "content"],
+      parsed.thinkingLevel,
+      (candidateModel, candidateThinking) => ({
+        model: candidateModel,
+        input: inputPayload,
+        system_instruction: systemInstruction,
+        ...(candidateThinking
+          ? { generation_config: { thinking_level: candidateThinking } }
+          : {}),
+        ...(parsed.useSearch ? { tools: [{ type: "google_search" }] } : {}),
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              title: { type: "string", description: "Short clear system title" },
+              summary: { type: "string", description: "1-2 sentence summary of what was built" },
+              entryHtml: {
+                type: "string",
+                description: "Complete self-contained runnable HTML5 document with inline CSS and JS",
               },
-            },
-            anticipatedNext: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  id: { type: "string" },
-                  title: { type: "string" },
-                  description: { type: "string" },
-                  prompt: {
-                    type: "string",
-                    description: "Exact actionable vibe-code instruction to automatically extend this system",
+              checks: {
+                type: "array",
+                items: { type: "string" },
+                description: "3-5 verified engineering & security checks included in this build",
+              },
+              files: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    path: { type: "string" },
+                    language: { type: "string" },
+                    content: { type: "string" },
                   },
-                  category: { type: "string" },
+                  required: ["path", "language", "content"],
                 },
-                required: ["id", "title", "description", "prompt", "category"],
+              },
+              anticipatedNext: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    title: { type: "string" },
+                    description: { type: "string" },
+                    prompt: {
+                      type: "string",
+                      description: "Exact actionable vibe-code instruction to automatically extend this system",
+                    },
+                    category: { type: "string" },
+                  },
+                  required: ["id", "title", "description", "prompt", "category"],
+                },
               },
             },
+            required: ["title", "summary", "entryHtml", "checks", "files", "anticipatedNext"],
           },
-          required: ["title", "summary", "entryHtml", "checks", "files", "anticipatedNext"],
         },
-      },
-    })
+      }),
+    )
 
     const data = parseJsonSafe<{
       title: string
@@ -580,7 +755,9 @@ REQUIREMENTS FOR entryHtml:
     }>(interaction.output_text)
 
     res.json({
-      model: toCodeRedAlias(model),
+      model: toCodeRedAlias(usedModel),
+      requestedModel: toCodeRedAlias(model),
+      fallbackUsed,
       ...data,
       sources: extractCitations(interaction.steps as unknown[]),
     })
@@ -618,38 +795,45 @@ app.post("/api/studio/anticipate", async (req, res) => {
       return
     }
 
-    const interaction = await ai.interactions.create({
-      model: "gemini-3.5-flash-lite",
-      input: `Analyze what the user is currently building or dreaming up and predict 4 high-leverage "Continue Suggestions" they can click to add automatically.\n\n${contextSummary}`,
-      system_instruction:
-        "You are a proactive engineering co-pilot inside Code Red. Anticipate logical next features, polish, persistence, interactivity, or security upgrades based on the user's draft or created ideas. Keep titles crisp (3-6 words) and prompts directly executable.",
-      generation_config: { thinking_level: "minimal" },
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            suggestions: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  id: { type: "string" },
-                  title: { type: "string" },
-                  description: { type: "string" },
-                  prompt: { type: "string" },
-                  category: { type: "string" },
+    const { interaction } = await runInteractionWithFallback(
+      ai,
+      "gemini-3.5-flash-lite",
+      "minimal",
+      (candidateModel, candidateThinking) => ({
+        model: candidateModel,
+        input: `Analyze what the user is currently building or dreaming up and predict 4 high-leverage "Continue Suggestions" they can click to add automatically.\n\n${contextSummary}`,
+        system_instruction:
+          "You are a proactive engineering co-pilot inside Code Red. Anticipate logical next features, polish, persistence, interactivity, or security upgrades based on the user's draft or created ideas. Keep titles crisp (3-6 words) and prompts directly executable.",
+        ...(candidateThinking
+          ? { generation_config: { thinking_level: candidateThinking } }
+          : {}),
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              suggestions: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    title: { type: "string" },
+                    description: { type: "string" },
+                    prompt: { type: "string" },
+                    category: { type: "string" },
+                  },
+                  required: ["id", "title", "description", "prompt", "category"],
                 },
-                required: ["id", "title", "description", "prompt", "category"],
               },
             },
+            required: ["suggestions"],
           },
-          required: ["suggestions"],
         },
-      },
-    })
+      }),
+    )
 
     const data = parseJsonSafe<{
       suggestions: Array<{
@@ -686,32 +870,37 @@ app.post("/api/studio/visual-studio", async (req, res) => {
     const dims = viewBoxMap[parsed.aspectRatio]
 
     if (parsed.kind === "image") {
-      const interaction = await ai.interactions.create({
+      const { interaction, usedModel, fallbackUsed } = await runInteractionWithFallback(
+        ai,
         model,
-        input: `Design a rich, museum-grade multi-layered editable SVG artwork (${dims.w}x${dims.h}) for:\n"${parsed.prompt}"\nVisual Style: ${parsed.style || "Obsidian & Crimson Cybernetic Poster"}`,
-        system_instruction: `You are Shard Vector, an algorithmic illustrator generating editable, multi-layered standalone SVG files.
+        undefined,
+        (candidateModel) => ({
+          model: candidateModel,
+          input: `Design a rich, museum-grade multi-layered editable SVG artwork (${dims.w}x${dims.h}) for:\n"${parsed.prompt}"\nVisual Style: ${parsed.style || "Obsidian & Crimson Cybernetic Poster"}`,
+          system_instruction: `You are Shard Vector, an algorithmic illustrator generating editable, multi-layered standalone SVG files.
 Rules for svgMarkup:
 - Root <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dims.w} ${dims.h}" width="${dims.w}" height="${dims.h}">
 - Organize artwork into 4 to 7 clean top-level <g id="layer_name" data-layer-name="Readable Layer Name"> groups (e.g. Background Grid, Atmospheric Glow, Primary Geometry, Typography, Telemetry Annotations) so users can toggle, reorder, and recolor layers live.
 - Include at least 1-2 clean <text> title/caption elements inside a Typography layer so users can edit text live.
 - Use rich <defs> (linearGradient, radialGradient, filter glow, pattern grids/halftones) and dramatic lighting.
 - Never use <script>, foreignObject, onload handlers, or external <image href="http..."> URLs.`,
-        store: false,
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema: {
-            type: "object",
-            properties: {
-              title: { type: "string" },
-              caption: { type: "string" },
-              palette: { type: "array", items: { type: "string" } },
-              svgMarkup: { type: "string" },
+          store: false,
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "object",
+              properties: {
+                title: { type: "string" },
+                caption: { type: "string" },
+                palette: { type: "array", items: { type: "string" } },
+                svgMarkup: { type: "string" },
+              },
+              required: ["title", "caption", "palette", "svgMarkup"],
             },
-            required: ["title", "caption", "palette", "svgMarkup"],
           },
-        },
-      })
+        }),
+      )
 
       const data = parseJsonSafe<{
         title: string
@@ -723,6 +912,8 @@ Rules for svgMarkup:
       res.json({
         kind: "image",
         model: "cr-shard-vector",
+        engineModel: toCodeRedAlias(usedModel),
+        fallbackUsed,
         width: dims.w,
         height: dims.h,
         ...data,
@@ -730,31 +921,36 @@ Rules for svgMarkup:
       return
     }
 
-    const interaction = await ai.interactions.create({
+    const { interaction, usedModel, fallbackUsed } = await runInteractionWithFallback(
+      ai,
       model,
-      input: `Create a smooth 60fps HTML5 Canvas motion-graphics video scene (${dims.w}x${dims.h}, ${parsed.durationSec}s seamless loop) for:\n"${parsed.prompt}"\nVisual Style: ${parsed.style || "Obsidian Cybernetic Motion"}`,
-      system_instruction: `You are a creative technologist generating self-contained HTML5 Canvas 2D motion video scenes that run at 60fps and can be recorded via canvas.captureStream().
+      undefined,
+      (candidateModel) => ({
+        model: candidateModel,
+        input: `Create a smooth 60fps HTML5 Canvas motion-graphics video scene (${dims.w}x${dims.h}, ${parsed.durationSec}s seamless loop) for:\n"${parsed.prompt}"\nVisual Style: ${parsed.style || "Obsidian Cybernetic Motion"}`,
+        system_instruction: `You are a creative technologist generating self-contained HTML5 Canvas 2D motion video scenes that run at 60fps and can be recorded via canvas.captureStream().
 Rules for htmlScene:
 - Return a COMPLETE HTML5 document (<!doctype html>...) containing ONE main <canvas id="stage" width="${dims.w}" height="${dims.h}"></canvas> scaled responsively with CSS (max-width:100%; max-height:100%; object-fit:contain; display:block; margin:auto; background:#050507;).
 - Animate purely in requestAnimationFrame using Canvas 2D drawing APIs (particles, gradients, dynamic camera parallax, kinetic typography, waveforms, geometric forms, light trails) in a smooth ${parsed.durationSec}-second loop.
 - Do NOT rely on external network assets or fonts so canvas capture never taints!
 - Expose window.__SCENE_DURATION = ${parsed.durationSec};`,
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            title: { type: "string" },
-            caption: { type: "string" },
-            palette: { type: "array", items: { type: "string" } },
-            htmlScene: { type: "string" },
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              caption: { type: "string" },
+              palette: { type: "array", items: { type: "string" } },
+              htmlScene: { type: "string" },
+            },
+            required: ["title", "caption", "palette", "htmlScene"],
           },
-          required: ["title", "caption", "palette", "htmlScene"],
         },
-      },
-    })
+      }),
+    )
 
     const data = parseJsonSafe<{
       title: string
@@ -765,7 +961,9 @@ Rules for htmlScene:
 
     res.json({
       kind: "video",
-      model: toCodeRedAlias(model),
+      model: toCodeRedAlias(usedModel),
+      requestedModel: toCodeRedAlias(model),
+      fallbackUsed,
       width: dims.w,
       height: dims.h,
       durationSec: parsed.durationSec,
@@ -792,27 +990,32 @@ app.post("/api/studio/layered-svg", async (req, res) => {
           ? { w: 720, h: 1280 }
           : { w: 1280, h: 720 }
 
-    const interaction = await ai.interactions.create({
-      model: "gemini-helium",
-      input: `Generate an editable layered SVG (${dims.w}x${dims.h}) for:\n"${parsed.prompt}"\nStyle: ${parsed.style || "Obsidian & Crimson Cybernetic"}`,
-      system_instruction: `You are Shard Vector. Return JSON with title, caption, palette, and svgMarkup.
+    const { interaction, usedModel, fallbackUsed } = await runInteractionWithFallback(
+      ai,
+      "gemini-helium",
+      undefined,
+      (candidateModel) => ({
+        model: candidateModel,
+        input: `Generate an editable layered SVG (${dims.w}x${dims.h}) for:\n"${parsed.prompt}"\nStyle: ${parsed.style || "Obsidian & Crimson Cybernetic"}`,
+        system_instruction: `You are Shard Vector. Return JSON with title, caption, palette, and svgMarkup.
 svgMarkup MUST have root <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dims.w} ${dims.h}" width="${dims.w}" height="${dims.h}"> and 5 distinct top-level <g id="..." data-layer-name="..."> layers plus editable <text> nodes. No <script>, no external URLs.`,
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            title: { type: "string" },
-            caption: { type: "string" },
-            palette: { type: "array", items: { type: "string" } },
-            svgMarkup: { type: "string" },
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              caption: { type: "string" },
+              palette: { type: "array", items: { type: "string" } },
+              svgMarkup: { type: "string" },
+            },
+            required: ["title", "caption", "palette", "svgMarkup"],
           },
-          required: ["title", "caption", "palette", "svgMarkup"],
         },
-      },
-    })
+      }),
+    )
 
     const data = parseJsonSafe<{
       title: string
@@ -823,6 +1026,8 @@ svgMarkup MUST have root <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${
 
     res.json({
       model: "cr-shard-vector",
+      engineModel: toCodeRedAlias(usedModel),
+      fallbackUsed,
       width: dims.w,
       height: dims.h,
       ...data,
@@ -884,19 +1089,26 @@ app.post("/api/studio/creator", async (req, res) => {
           ? turnContent
           : parsed.message
 
-    const interaction = await ai.interactions.create({
+    const { interaction, usedModel, fallbackUsed } = await runInteractionWithFallback(
+      ai,
       model,
-      input: inputSteps,
-      ...(parsed.systemInstruction?.trim()
-        ? { system_instruction: parsed.systemInstruction.trim() }
-        : {}),
-      ...(thinking ? { generation_config: { thinking_level: thinking } } : {}),
-      ...(tools.length > 0 ? { tools } : {}),
-      ...(parsed.outputFormat === "json"
-        ? { response_format: { type: "text", mime_type: "application/json" } }
-        : {}),
-      store: false,
-    })
+      parsed.thinkingLevel,
+      (candidateModel, candidateThinking) => ({
+        model: candidateModel,
+        input: inputSteps,
+        ...(parsed.systemInstruction?.trim()
+          ? { system_instruction: parsed.systemInstruction.trim() }
+          : {}),
+        ...(candidateThinking
+          ? { generation_config: { thinking_level: candidateThinking } }
+          : {}),
+        ...(tools.length > 0 ? { tools } : {}),
+        ...(parsed.outputFormat === "json"
+          ? { response_format: { type: "text", mime_type: "application/json" } }
+          : {}),
+        store: false,
+      }),
+    )
 
     const thoughts = (interaction.steps ?? [])
       .filter((s) => (s as { type?: string }).type === "thought")
@@ -911,7 +1123,9 @@ app.post("/api/studio/creator", async (req, res) => {
       .join("\n")
 
     res.json({
-      model: toCodeRedAlias(model),
+      model: toCodeRedAlias(usedModel),
+      requestedModel: toCodeRedAlias(model),
+      fallbackUsed,
       text: interaction.output_text ?? "",
       thoughts,
       sources: extractCitations(interaction.steps as unknown[]),
@@ -932,36 +1146,41 @@ app.post("/api/studio/creator-architect", async (req, res) => {
     const ai = getAi()
     const model = resolveFreeTextModel(parsed.model)
 
-    const interaction = await ai.interactions.create({
+    const { interaction, usedModel, fallbackUsed } = await runInteractionWithFallback(
+      ai,
       model,
-      input: `Create a reusable Code Red AI Creator blueprint for:\n"${parsed.goal}"`,
-      system_instruction:
-        "Design an AI agent persona for Code Red with a crisp name, role tagline, detailed systemInstruction, 3 starter test prompts, and a downloadable TypeScript snippet.",
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            name: { type: "string" },
-            tagline: { type: "string" },
-            recommendedModel: { type: "string" },
-            systemInstruction: { type: "string" },
-            starterPrompts: { type: "array", items: { type: "string" } },
-            sdkCode: { type: "string" },
+      undefined,
+      (candidateModel) => ({
+        model: candidateModel,
+        input: `Create a reusable Code Red AI Creator blueprint for:\n"${parsed.goal}"`,
+        system_instruction:
+          "Design an AI agent persona for Code Red with a crisp name, role tagline, detailed systemInstruction, 3 starter test prompts, and a downloadable TypeScript snippet.",
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              tagline: { type: "string" },
+              recommendedModel: { type: "string" },
+              systemInstruction: { type: "string" },
+              starterPrompts: { type: "array", items: { type: "string" } },
+              sdkCode: { type: "string" },
+            },
+            required: [
+              "name",
+              "tagline",
+              "recommendedModel",
+              "systemInstruction",
+              "starterPrompts",
+              "sdkCode",
+            ],
           },
-          required: [
-            "name",
-            "tagline",
-            "recommendedModel",
-            "systemInstruction",
-            "starterPrompts",
-            "sdkCode",
-          ],
         },
-      },
-    })
+      }),
+    )
 
     const data = parseJsonSafe<{
       name: string
@@ -974,6 +1193,8 @@ app.post("/api/studio/creator-architect", async (req, res) => {
 
     res.json({
       ...data,
+      model: toCodeRedAlias(usedModel),
+      fallbackUsed,
       recommendedModel: toCodeRedAlias(resolveFreeTextModel(data.recommendedModel)),
     })
   } catch (err) {
@@ -997,35 +1218,67 @@ app.post("/api/studio/tts", async (req, res) => {
           ? "gemini-3.8-flash-tts"
           : "gemini-3.8-flash-lite-tts"
 
-    const interaction =
-      parsed.speakers && parsed.speakers.length > 0
-        ? await audioAi.interactions.create({
-            model: "gemini-3.8-flash-tts",
-            input: [
-              {
-                type: "text",
-                text: parsed.text,
-                annotations: parsed.style
-                  ? [
-                      {
-                        type: "speech_metadata",
-                        speaker: parsed.speakers[0].speaker,
-                        style: parsed.style,
-                      },
-                    ]
-                  : undefined,
-              },
-            ],
-            response_format: { type: "audio" },
-            generation_config: {
-              speech_config: {
-                speakers: parsed.speakers,
-              },
+    let interaction: Awaited<ReturnType<GoogleGenAI["interactions"]["create"]>>
+    if (parsed.speakers && parsed.speakers.length > 0) {
+      try {
+        interaction = await audioAi.interactions.create({
+          model: "gemini-3.8-flash-tts",
+          input: [
+            {
+              type: "text",
+              text: parsed.text,
+              annotations: parsed.style
+                ? [
+                    {
+                      type: "speech_metadata",
+                      speaker: parsed.speakers[0].speaker,
+                      style: parsed.style,
+                    },
+                  ]
+                : undefined,
             },
-            store: false,
-          })
-        : await audioAi.interactions.create({
-            model,
+          ],
+          response_format: { type: "audio" },
+          generation_config: {
+            speech_config: {
+              speakers: parsed.speakers,
+            },
+          },
+          store: false,
+        })
+      } catch (err) {
+        if (!isRetryableModelError(err)) throw err
+        await sleep(300)
+        // Fall back cleanly to single-speaker lite TTS if multi-speaker TTS is saturated
+        interaction = await audioAi.interactions.create({
+          model: "gemini-3.8-flash-lite-tts",
+          input: [
+            {
+              type: "text",
+              text: parsed.text,
+              annotations: parsed.style
+                ? [{ type: "speech_metadata", style: parsed.style }]
+                : undefined,
+            },
+          ],
+          response_format: { type: "audio" },
+          generation_config: {
+            speech_config: [{ language: "en-US", voice: parsed.voice }],
+          },
+          store: false,
+        })
+      }
+    } else {
+      const ttsCandidates =
+        model === "gemini-3.8-flash-tts"
+          ? ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"]
+          : ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]
+      let lastTtsErr: unknown
+      let okInteraction: Awaited<ReturnType<GoogleGenAI["interactions"]["create"]>> | null = null
+      for (const ttsCandidate of ttsCandidates) {
+        try {
+          okInteraction = await audioAi.interactions.create({
+            model: ttsCandidate,
             input: [
               {
                 type: "text",
@@ -1041,6 +1294,16 @@ app.post("/api/studio/tts", async (req, res) => {
             },
             store: false,
           })
+          break
+        } catch (err) {
+          lastTtsErr = err
+          if (!isRetryableModelError(err)) throw err
+          await sleep(200)
+        }
+      }
+      if (!okInteraction) throw lastTtsErr
+      interaction = okInteraction
+    }
 
     const audio = interaction.output_audio
     if (!audio?.data) {
@@ -1281,28 +1544,33 @@ app.post("/api/studio/analyze-doc", async (req, res) => {
       inputBlocks = `${promptBody}\n\n--- FILE CONTENT (${parsed.fileName}) ---\n${decoded}`
     }
 
-    const interaction = await ai.interactions.create({
-      model: "gemini-helium",
-      input: inputBlocks,
-      system_instruction:
-        "You are Crimson Pulse Document Intelligence inside Code Red. Produce accurate, source-grounded analysis without inventing facts absent from the uploaded file.",
-      store: false,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            title: { type: "string" },
-            summary: { type: "string" },
-            keyPoints: { type: "array", items: { type: "string" } },
-            entities: { type: "array", items: { type: "string" } },
-            answer: { type: "string" },
+    const { interaction, usedModel, fallbackUsed } = await runInteractionWithFallback(
+      ai,
+      "gemini-helium",
+      undefined,
+      (candidateModel) => ({
+        model: candidateModel,
+        input: inputBlocks,
+        system_instruction:
+          "You are Crimson Pulse Document Intelligence inside Code Red. Produce accurate, source-grounded analysis without inventing facts absent from the uploaded file.",
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              summary: { type: "string" },
+              keyPoints: { type: "array", items: { type: "string" } },
+              entities: { type: "array", items: { type: "string" } },
+              answer: { type: "string" },
+            },
+            required: ["title", "summary", "keyPoints", "entities", "answer"],
           },
-          required: ["title", "summary", "keyPoints", "entities", "answer"],
         },
-      },
-    })
+      }),
+    )
 
     const data = parseJsonSafe<{
       title: string
@@ -1313,7 +1581,8 @@ app.post("/api/studio/analyze-doc", async (req, res) => {
     }>(interaction.output_text)
 
     res.json({
-      model: "cr-crimson-pulse",
+      model: toCodeRedAlias(usedModel),
+      fallbackUsed,
       fileName: parsed.fileName,
       ...data,
     })

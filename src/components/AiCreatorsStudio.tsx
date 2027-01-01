@@ -184,7 +184,14 @@ export function AiCreatorsStudio({ onAgentSignal, onLog }: AiCreatorsStudioProps
         sources: data.sources || undefined,
       }
       setTurns((prev) => [...prev, assistantTurn])
-      onLog(`[${activeCreator.name}] responded (${assistantTurn.text.length} chars)`)
+      const actualModelName =
+        CODERED_MODELS.find((m) => m.id === data.model)?.name || modelLabel
+      if (data.fallbackUsed) {
+        onLog(
+          `[${activeCreator.name}] ${modelLabel} busy — auto-fell back to ${actualModelName}`,
+        )
+      }
+      onLog(`[${activeCreator.name}] responded (${assistantTurn.text.length} chars · ${actualModelName})`)
       onAgentSignal({
         state: "speaking",
         note: `${activeCreator.name} ready`,

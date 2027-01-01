@@ -248,6 +248,9 @@ export function OracleMatchStudio({ onAgentSignal, onLog }: OracleMatchStudioPro
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
       setDocReport(data as DocReport)
+      if (data.fallbackUsed) {
+        onLog("Primary Doc Intel engine busy — completed via lower-tier fallback engine")
+      }
       onLog(`Completed grounded analysis of ${docFile.name}`)
       onAgentSignal({
         state: "speaking",

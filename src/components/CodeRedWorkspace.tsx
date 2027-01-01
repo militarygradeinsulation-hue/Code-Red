@@ -438,7 +438,14 @@ export function CodeRedWorkspace({
         setStreamProgress(0)
         pendingReplyRef.current = `${built.title} is live in sandbox.`
 
-        appendLog(`Mounted "${built.title}" (${files.length} files)`)
+        const resolvedModelName =
+          CODERED_MODELS.find((m) => m.id === data.model)?.name || data.model
+        if (data.fallbackUsed) {
+          appendLog(
+            `High demand on ${modelMeta.name} — auto-switched to lower tier ${resolvedModelName}`,
+          )
+        }
+        appendLog(`Mounted "${built.title}" (${files.length} files · ${resolvedModelName})`)
         if (built.anticipatedNext?.length) {
           appendLog(
             `Anticipated ${built.anticipatedNext.length} continue upgrades`,
