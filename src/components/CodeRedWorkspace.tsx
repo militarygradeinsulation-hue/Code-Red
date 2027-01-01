@@ -192,7 +192,8 @@ export function CodeRedWorkspace({
   const pendingReplyRef = React.useRef("Build ready.")
   const onSignalRef = React.useRef(onAgentSignal)
   onSignalRef.current = onAgentSignal
-  const logEndRef = React.useRef<HTMLDivElement | null>(null)
+  const logScrollRef = React.useRef<HTMLDivElement | null>(null)
+  const prevLogLenRef = React.useRef(INITIAL_LOGS.length)
 
   const streamRef = React.useRef<MediaStream | null>(null)
   const audioCtxRef = React.useRef<AudioContext | null>(null)
@@ -204,7 +205,10 @@ export function CodeRedWorkspace({
   }, [])
 
   React.useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" })
+    if (logs.length > prevLogLenRef.current && logScrollRef.current) {
+      logScrollRef.current.scrollTop = logScrollRef.current.scrollHeight
+    }
+    prevLogLenRef.current = logs.length
   }, [logs])
 
   React.useEffect(() => {
@@ -1637,7 +1641,10 @@ export function CodeRedWorkspace({
                     aria-hidden="true"
                     className="cr-halftone-corner-br pointer-events-none absolute right-0 bottom-0 h-28 w-28 opacity-45"
                   />
-                  <div className="relative z-10 h-[248px] overflow-y-auto pr-1 space-y-0.5">
+                  <div
+                    ref={logScrollRef}
+                    className="relative z-10 h-[248px] overflow-y-auto pr-1 space-y-0.5"
+                  >
                     {logs.map((line, i) => (
                       <div key={i} className="flex items-start gap-2">
                         <span className="select-none text-[#ff1f2d]">&gt;</span>
@@ -1665,7 +1672,6 @@ export function CodeRedWorkspace({
                       <span className="select-none text-[#ff1f2d]">&gt;</span>
                       <span className="cr-cursor-blink inline-block h-3.5 w-2 bg-zinc-200" />
                     </div>
-                    <div ref={logEndRef} />
                   </div>
                 </div>
               )}

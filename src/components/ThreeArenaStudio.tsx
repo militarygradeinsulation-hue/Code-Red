@@ -485,6 +485,12 @@ export function ThreeArenaStudio({ onAgentSignal, onLog }: ThreeArenaStudioProps
 
     const onKeyDown = (ev: KeyboardEvent) => {
       keys[ev.code] = true
+      if (
+        gamePhaseRef.current === "playing" &&
+        (ev.code === "ArrowUp" || ev.code === "ArrowDown" || ev.code === "ArrowLeft" || ev.code === "ArrowRight")
+      ) {
+        ev.preventDefault()
+      }
       if (ev.code === "Space") {
         ev.preventDefault()
         fireBolt()

@@ -256,13 +256,14 @@ export default function App() {
         <header className="sticky top-0 z-40 border-b border-zinc-800/80 bg-[#070709]/95 backdrop-blur-md">
           <div className="mx-auto flex max-w-6xl items-center justify-between gap-6 px-5 sm:px-8 py-3">
             <div className="flex items-center gap-7">
-              <a
-                href="#"
+              <button
+                type="button"
                 aria-label="Code Red home"
+                onClick={() => setWorkspaceTab(null)}
                 className="flex items-center gap-2 text-white hover:opacity-90 transition-opacity shrink-0"
               >
                 <StairPixelMark />
-              </a>
+              </button>
 
               <nav className="hidden sm:flex items-center gap-7 font-mono text-xs text-zinc-200">
                 <button
@@ -414,8 +415,6 @@ export default function App() {
           onSelectOverride={setManualOverride}
           onLoadBuild={(b) => {
             setExternalBuild({ ...b })
-            const el = document.getElementById("sandbox")
-            if (el) el.scrollIntoView({ behavior: "smooth", block: "start" })
           }}
           onReplayGlitch={runGlitchToCalm}
           onOpenPricing={() => setPricingOpen(true)}
